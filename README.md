@@ -7,6 +7,13 @@ the CAMO format (Causal Mosaic schema, ../causalmosaic/causalmosaic.yaml).
 Setup:   uv sync
 Usage:   uv run ecolink run <paper>      extraction pipeline -> claims + CAMO graph
          uv run ecolink graph <paper>    render a graph (yaml/svg/png/html)
+         uv run ecolink score [<paper>]  score a run against annotations/ (edge level)
+         uv run ecolink hand-annotate <paper>
+                                         HTML form for writing a gold annotation by hand:
+                                         pick sentences, add edges; the YAML for
+                                         annotations/gold/<slug>.yaml builds at the bottom
+                                         (autosaved in the browser; an existing gold file
+                                         is loaded back in, --fresh to start empty)
 
 <paper> can be a slug (2F76GVEE), a filename (2F76GVEE.md) or a path
 (corpus/2F76GVEE.md). Both `run` and `graph` write into a folder named after
@@ -15,12 +22,13 @@ the paper, ./out/<slug>/ (change the root with -o); `graph` writes:
   <slug>.camo.yaml   the CAMO CausalGraph
   <slug>.svg         causal diagram (browser or image viewer)
   <slug>.png         raster of the same (needs rsvg-convert or ImageMagick)
-  <slug>.html        diagram + node/edge tables + raw YAML
+  <slug>.html        interactive diagram + node/edge tables + raw YAML
 
 Pick outputs with -f, e.g. `-f svg,html`. Add --open to open the result.
 
-The HTML page is split in half. Left: the graph (diagram, node and edge
-tables, YAML). Right: what each pipeline stage produced, read from
+The HTML page is split in half. Left: the graph (interactive diagram drawn
+with force-graph: hover a node or edge to see all its CAMO fields, drag nodes,
+scroll to zoom; then node and edge tables, YAML). Right: what each pipeline stage produced, read from
 <slug>.claims.json, with scores against a reference on top:
   scores vs reference   GOLD (human) or SILVER (machine) badge; claims found
                         (findings whose sentence got "yes"), potential claims
@@ -99,7 +107,8 @@ Layout
   src/ecolink/llm.py         Brine client, prompts, reply parsing
   src/ecolink/intermediate.py  <slug>.claims.json format
   src/ecolink/camo.py        CAMO graph construction + vocab tables
-  src/ecolink/render/        visualisation layer (layout, SVG, HTML, PNG)
+  src/ecolink/render/        visualisation layer (layout, SVG, HTML, PNG; force.py =
+                             interactive graph, force-graph vendored in render/vendor/, MIT)
   src/ecolink/cli.py         `ecolink` command
 
 Status: no stage emits nodes or edges yet, so every graph is empty

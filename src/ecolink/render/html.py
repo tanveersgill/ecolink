@@ -1,6 +1,6 @@
 """Self-contained HTML page, split in two halves.
 
-Left: the CAMO graph (SVG diagram, node/edge tables, raw YAML).
+Left: the CAMO graph (interactive force-graph diagram with hover details, node/edge tables, raw YAML).
 Right: what each pipeline stage produced for this paper, read from
 `<slug>.claims.json` (via `annotations.Comparison.claims`), with the scores
 against the gold/silver reference on top:
@@ -26,7 +26,7 @@ import yaml
 from ecolink import camo
 from ecolink.annotations import Comparison, own_yes_count
 from ecolink.llm import verdict_of
-from ecolink.render.svg import render_svg
+from ecolink.render import force
 
 CSS = """
 *{box-sizing:border-box}
@@ -38,8 +38,6 @@ body{font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;m
 @media (max-width:1000px){.split{grid-template-columns:1fr;height:auto}.pane{overflow:visible}}
 h1{font-size:17px;margin:0 0 4px}
 h2{font-size:15px;margin:24px 0 8px;color:#424242}
-.diagram{background:#fff;border:1px solid #e0e0e0;border-radius:8px;overflow:auto}
-.diagram svg{display:block;margin:0 auto;max-width:none}
 table{border-collapse:collapse;width:100%;background:#fff;font-size:13px}
 th,td{border:1px solid #e0e0e0;padding:5px 8px;text-align:left;vertical-align:top}
 th{background:#fafafa}
@@ -461,10 +459,10 @@ def render_html(graph: camo.Graph, title: str | None = None, comparison: Compari
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{escape(str(title))} - ecolink</title>
-<style>{CSS}</style></head>
+<style>{CSS}{force.CSS}</style></head>
 <body><div class="split">
 <main class="pane graph-pane">
-<div class="diagram">{render_svg(graph, title)}</div>
+{force.render_force_graph(graph)}
 <h2>Nodes ({len(nodes)})</h2>
 {_table(["id", "label", "entity_type", "entity_term"], node_rows, "No nodes.")}
 <h2>Edges ({len(edges)})</h2>

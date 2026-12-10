@@ -174,7 +174,8 @@ def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | Non
     Claims attributed to cited work or background (or without a source) stay in the
     claims file but not in the graph. Nodes are shared across claims within the paper;
     an edge is one claim, carrying its sentence. Repeats of the same arrow from the same
-    sentence become one edge. `entities` (from the ontology step) maps raw entity text
+    sentence become one edge; claims that differ only in amount (one per dose level) stay
+    separate edges. `entities` (from the ontology step) maps raw entity text
     to {name, term}; without it the raw text is used.
     """
     doc_id = (graph.get("source_document") or {}).get("document_id", "")
@@ -195,6 +196,8 @@ def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | Non
             ends.append(nodes[key]["id"])
         subject, obj = ends
         key = (subject, claim["predicate"], obj, claim.get("negated", False), claim.get("sentence_id"))
+        if claim.get("amount"):  # one edge per dose level; ids of amount-less edges stay as before
+            key += (claim["amount"],)
         if key in edges:
             continue
         predicate, language, adjusted = consistent_strength(

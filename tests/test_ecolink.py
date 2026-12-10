@@ -84,6 +84,28 @@ def test_sample_graph_renders(sample_graph):
     assert "increased cover of Sphagnum" in html
 
 
+def test_html_graph_is_interactive_with_hover_details(sample_graph):
+    import json
+    import re
+    html = render_html(sample_graph)
+    data = json.loads(re.search(r'<script type="application/json" id="fg-data">(.*?)</script>', html, re.S)
+                      .group(1).replace("<\\/", "</"))
+    assert len(data["nodes"]) == 5 and len(data["links"]) == 5
+    assert "ForceGraph" in html  # library inlined: the page works offline
+    tips = " ".join(l["tip"] for l in data["links"])
+    assert "NOT disrupts" in tips and "causal language" in tips
+    assert all(n["tip"].startswith('<div class="tip">') for n in data["nodes"])
+
+
+def test_force_graph_labels_are_name_plus_change_marker():
+    from ecolink.render import force
+    node = {"id": "n1", "name": "Sanguinaria canadensis density", "entity_term": "NCBITaxon:3472",
+            "measured_attribute": "density", "state_or_change_qualifier": "decreased"}
+    assert force.short_label(node) == "Sanguinaria canadensis density\u00a0↓"  # no "density of ... density"
+    assert force.short_label({**node, "state_or_change_qualifier": "occurred"}) == "Sanguinaria canadensis density"
+    assert "(decreased)" in force.node_tip(node)
+
+
 def test_layout_handles_cycles(sample_graph):
     labels = {n["id"]: n["name"] for n in sample_graph["nodes"]}
     links = [(e["subject"], e["object"]) for e in sample_graph["edges"]] + [("n:wt", "n:wt")]

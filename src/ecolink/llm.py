@@ -24,6 +24,8 @@ from typing import Any, Protocol
 
 DEFAULT_URL = "https://brine.sharcnet.ca"
 DEFAULT_MODEL = "Qwen3.8-27B"
+REGOLO_URL = "https://api.regolo.ai/v1"
+REGOLO_MODEL = "qwen3.8-27b"
 
 
 class LLMError(RuntimeError):
@@ -64,10 +66,26 @@ class BrineClient:
         self._client = OpenAI(base_url=base, api_key=self.api_key, timeout=self.timeout, max_retries=3)
 
     @classmethod
-    def from_env(cls, model: str | None = None, **kwargs: Any) -> BrineClient:
+    def from_env(cls, model: str | None = None, provider: str | None = None, **kwargs: Any) -> BrineClient:
+        """Client for `provider` (brine or regolo; default $ECOLINK_PROVIDER, else brine).
+
+        brine:  $BRINE_URL / $BRINE_URI, $BRINE_API_KEY, $BRINE_MODEL (default Qwen3.8-27B)
+        regolo: $REGOLO_URL (default https://api.regolo.ai/v1), $REGOLO_API_KEY,
+                $REGOLO_MODEL (default qwen3.8-27b, the same model as Brine's default)
+        """
         from dotenv import find_dotenv, load_dotenv
 
         load_dotenv(find_dotenv(usecwd=True))  # nearest .env from the cwd up; env vars win
+        provider = (provider or os.environ.get("ECOLINK_PROVIDER") or "brine").lower()
+        if provider == "regolo":
+            base = os.environ.get("REGOLO_URL") or REGOLO_URL
+            key = os.environ.get("REGOLO_API_KEY")
+            if not key:
+                raise LLMError("REGOLO_API_KEY must be set (environment or .env)")
+            return cls(base_url=base, api_key=key,
+                       model=model or os.environ.get("REGOLO_MODEL") or REGOLO_MODEL, **kwargs)
+        if provider != "brine":
+            raise LLMError(f"unknown provider {provider!r}; choose brine or regolo")
         base = os.environ.get("BRINE_URL") or os.environ.get("BRINE_URI") or DEFAULT_URL
         key = os.environ.get("BRINE_API_KEY")
         if not key:
@@ -343,8 +361,9 @@ go in the fields below), and leave out the attribute.
   - entity_type: taxon (a species or other named taxon), management_intervention (something \
 people do), environmental_variable, environmental_process, or composite_variable (a group of \
 species, or a community measure)
-  - attribute: what is measured about the entity ("cover", "richness", "survival"), or null if \
-nothing is measured, as for most interventions
+  - attribute: what is measured about the entity ("cover", "richness", "survival"), only if the \
+sentence names it, in its words (or their noun form: "germinated" is "germination"). Otherwise null: \
+never add a general word the sentence doesn't use, such as abundance, level, amount or magnitude.
   - change: what happened to it: increased, decreased, unchanged, present, absent, introduced, \
 removed, occurred, or null if the sentence doesn't say
 - predicate: causes (the default), contributes_to (one of several causes), prevents, enables, or \
@@ -356,6 +375,11 @@ no_relationship (null result)
 - hedge: the hedging words copied from the sentence, or null
 - amount: how much or how strongly the cause was applied or present, in the sentence's words \
 ("twice a year", "high intensity", "above 10 cm"), or null
+- levels: when the sentence says the claim holds at two or more distinct levels, doses or \
+intensities of the cause, the list of those levels, each written so it reads on its own \
+("moderate", "heavy"; "5 cm", "10 cm"). If the sentence names the same levels in more than one \
+way, give each way as its own list: "intermediate and high densities (7 and 20 plants/m2)" is \
+[["intermediate", "high"], ["7 plants/m2", "20 plants/m2"]]. Otherwise []
 - condition: where, when or for whom the claim holds ("in dry years", "on north-facing slopes", \
 "for seedlings"), or null
 - compared_to: what the cause or treated group is compared against ("unburned plots", "before \
@@ -366,10 +390,15 @@ cite support), cited_work (attributed to a cited study; citation markers look li
 
 Rules:
 - One claim per cause-effect pair: "burning reduced shrub and grass cover" is two claims.
+- Give a claim once even if it holds at several levels of the cause; list the levels in levels: \
+"moderate and heavy grazing reduced grass cover" is one claim with levels [["moderate", "heavy"]].
 - Put the direction in "change", not in the predicate: "X reduced Y" is cause X, predicate \
 causes, effect Y with change decreased.
 - For a null result, set negated true, causal_language no_relationship, and the effect's change \
 "unchanged".
+- If the sentence says something happened to an entity without saying what was measured, the \
+attribute is null and the change says what happened: "fencing suppressed the invasive grass" is \
+effect "invasive grass", attribute null, change decreased.
 - Keep the entity bare: never put an amount, condition, comparison or the attribute inside it. \
 "soil moisture under heavy mulch" is entity "soil", attribute "moisture", amount "heavy".
 - associated_with goes with associational (or no_relationship) language; causes never does.
@@ -384,22 +413,22 @@ Sentence 2: In dry years, heavy grazing reduced perennial grass cover relative t
   "predicate": "causes",
   "effect": {"entity": "soil", "entity_type": "environmental_variable", "attribute": "moisture", \
 "change": "increased"},
-  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": null, "condition": null, \
-"compared_to": null, "source": "this_study"},
+  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": null, "levels": [], \
+"condition": null, "compared_to": null, "source": "this_study"},
  {"cause": {"entity": "mulching", "entity_type": "management_intervention", "attribute": null, \
 "change": "occurred"},
   "predicate": "causes",
   "effect": {"entity": "seedlings", "entity_type": "composite_variable", "attribute": "survival", \
 "change": "unchanged"},
-  "negated": true, "causal_language": "no_relationship", "hedge": null, "amount": null, "condition": null, \
-"compared_to": null, "source": "this_study"}]},
+  "negated": true, "causal_language": "no_relationship", "hedge": null, "amount": null, "levels": [], \
+"condition": null, "compared_to": null, "source": "this_study"}]},
  {"n": 2, "claims": [
  {"cause": {"entity": "grazing", "entity_type": "management_intervention", "attribute": null, \
 "change": "occurred"},
   "predicate": "causes",
   "effect": {"entity": "perennial grasses", "entity_type": "composite_variable", "attribute": "cover", \
 "change": "decreased"},
-  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": "heavy", \
+  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": "heavy", "levels": [], \
 "condition": "in dry years", "compared_to": "ungrazed plots", "source": "this_study"}]}]}
 
 Reply with JSON only. Include every sentence number exactly once."""
@@ -435,12 +464,13 @@ EXTRACT_SCHEMA: dict[str, Any] = {
                 "causal_language": {"type": "string", "enum": list(CAUSAL_LANGUAGES)},
                 "hedge": _nullable({"type": "string"}),
                 "amount": _nullable({"type": "string"}),
+                "levels": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
                 "condition": _nullable({"type": "string"}),
                 "compared_to": _nullable({"type": "string"}),
                 "source": {"type": "string", "enum": list(SOURCES)},
             },
             "required": ["cause", "predicate", "effect", "negated", "causal_language", "hedge", "amount",
-                         "condition", "compared_to", "source"],
+                         "levels", "condition", "compared_to", "source"],
             "additionalProperties": False,
         }}},
         "required": ["n", "claims"],
@@ -498,9 +528,45 @@ def parse_claim(item: Any) -> dict[str, Any] | None:
             "causal_language": language or "direct_causal",
             "hedge": _text(item.get("hedge")),
             "amount": _text(item.get("amount")),
+            "levels": _levels(item.get("levels")),
             "condition": _text(item.get("condition")),
             "compared_to": _text(item.get("compared_to")),
             "source": _choice(item.get("source"), SOURCES)}
+
+
+def _levels(value: Any) -> list[list[str]]:
+    """The level lists of a claim; a flat list is read as one list."""
+    if not isinstance(value, list):
+        return []
+    if value and all(isinstance(v, str) for v in value):
+        value = [value]
+    out = []
+    for lst in value:
+        if isinstance(lst, list):
+            items = [t for t in (_text(v) for v in lst) if t]
+            if items:
+                out.append(items)
+    return out
+
+
+def _numeric(levels: list[str]) -> bool:
+    return all(re.match(r"[<>~≈]?\s*[\d.,]", lv) for lv in levels)
+
+
+def split_levels(claim: dict[str, Any]) -> list[dict[str, Any]]:
+    """One claim per level of the cause, each with that level as its amount.
+
+    When the sentence names the same levels more than one way ("intermediate and higher
+    densities of 7, 9, 11, 15 and 20"), the split uses the shortest list: the less specific
+    one. A single list splits only if it names levels in words (low, intermediate, high): a
+    lone list of numbers ("densities of 9 and 11 ramets/m2") is one treatment group, so the
+    claim stays whole. A claim with no list of two or more levels stays one claim.
+    """
+    lists = [lst for lst in claim.get("levels") or [] if len(lst) >= 2]
+    if not lists or (len(lists) == 1 and _numeric(lists[0])):
+        return [claim]
+    chosen = min(lists, key=len)  # first shortest on a tie
+    return [{**claim, "amount": level} for level in dict.fromkeys(chosen)]
 
 
 def parse_extract_reply(reply: str, n: int) -> list[dict[str, Any]]:
@@ -519,8 +585,8 @@ def parse_extract_reply(reply: str, n: int) -> list[dict[str, Any]]:
             continue
         if 1 <= k <= n:
             parsed = [parse_claim(c) for c in item["claims"]]
-            claims = [c for c in parsed if c is not None]
-            by_n[k] = {"claims": claims, "dropped": len(parsed) - len(claims)}
+            claims = [s for c in parsed if c is not None for s in split_levels(c)]
+            by_n[k] = {"claims": claims, "dropped": sum(1 for c in parsed if c is None)}
     missing = [k for k in range(1, n + 1) if k not in by_n]
     if missing:
         raise ValueError(f"reply is missing sentences {missing}")

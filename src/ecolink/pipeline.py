@@ -213,6 +213,8 @@ class LLMStage:
         ctx.info[self.name] = {"model": self.client.model, "sentence_batch_size": self.batch_size,
                                "batches": len(groups), "sentences": len(todo) + reused,
                                "reused": reused}
+        if getattr(self.client, "base_url", None):  # which endpoint served it (Brine vs Regolo)
+            ctx.info[self.name]["endpoint"] = self.client.base_url
 
 
 @dataclass

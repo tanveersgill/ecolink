@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ecolink import annotations, camo, cli, corpus, llm, taxa
+from ecolink import annotations, camo, cli, corpus, llm, score, taxa
 from ecolink.citations import Citations, parse_reference, parse_references
 from ecolink.doctable import DocTable, keys_for
 from ecolink.pipeline import DetectCausal, extraction_pipeline
@@ -388,6 +388,21 @@ def test_from_env_defaults_to_brine(monkeypatch, tmp_path):
     assert llm.BrineClient.from_env().base_url == "https://api.regolo.ai/v1"
 
 
+def test_from_env_regolo_provider(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for v in ("REGOLO_URL", "REGOLO_MODEL", "REGOLO_API_KEY", "ECOLINK_PROVIDER"):
+        monkeypatch.delenv(v, raising=False)
+    with pytest.raises(llm.LLMError, match="REGOLO_API_KEY"):
+        llm.BrineClient.from_env(provider="regolo")
+    monkeypatch.setenv("REGOLO_API_KEY", "k")
+    c = llm.BrineClient.from_env(provider="regolo")
+    assert (c.base_url, c.model) == ("https://api.regolo.ai/v1", "qwen3.8-27b")
+    monkeypatch.setenv("ECOLINK_PROVIDER", "regolo")
+    assert llm.BrineClient.from_env().model == "qwen3.8-27b"
+    with pytest.raises(llm.LLMError, match="unknown provider"):
+        llm.BrineClient.from_env(provider="nope")
+
+
 def test_detect_causal_sends_schema(run_corpus):
     client = FakeClient()
     ctx = extraction_pipeline(DocTable()).run(corpus.load("PEAT01", run_corpus))
@@ -498,6 +513,23 @@ def test_parse_extract_reply_normalises_claims():
     assert (odd["amount"], odd["condition"], odd["compared_to"]) == (None, None, None)
 
 
+def test_parse_extract_splits_on_the_least_specific_level_list():
+    base = {"cause": DITCH_BLOCKING, "predicate": "causes", "effect": WATER_TABLE, "negated": False,
+            "causal_language": "direct_causal", "hedge": None, "amount": "intermediate and high densities",
+            "condition": None, "compared_to": None, "source": "this_study"}
+    reply = json.dumps({"results": [
+        {"n": 1, "claims": [{**base, "levels": [["7 m", "9 m", "20 m"], ["intermediate", "high"]]}]},
+        {"n": 2, "claims": [{**base, "levels": [["9 m", "11 m"]]}]},
+        {"n": 3, "claims": [{**base, "levels": [["only"]]}, {**base}]},  # one level; levels missing
+        {"n": 4, "claims": [{**base, "levels": [["low", "high"]]}]}]})
+    one, two, three, four = llm.parse_extract_reply(reply, 4)
+    assert [c["amount"] for c in one["claims"]] == ["intermediate", "high"]
+    assert [c["amount"] for c in two["claims"]] == ["intermediate and high densities"]  # lone numbers: whole
+    assert [c["amount"] for c in three["claims"]] == ["intermediate and high densities"] * 2
+    assert [c["amount"] for c in four["claims"]] == ["low", "high"]
+    assert one["dropped"] == 0 and three["claims"][1]["levels"] == []
+
+
 def test_parse_extract_keeps_amount_condition_comparison():
     reply = json.dumps({"results": [{"n": 1, "claims": [
         {"cause": DITCH_BLOCKING, "predicate": "causes", "effect": WATER_TABLE, "negated": False,
@@ -568,6 +600,20 @@ def test_build_graph_projects_this_study_claims():
     assert e3["negated"] is True and e3["causal_language"] == "no_relationship"
     assert e3["philosophical_accounts"] == ["regularity"]
     assert len({e["id"] for e in graph["edges"]}) == 3
+
+
+def test_build_graph_keeps_one_edge_per_dose_level():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    base = {"predicate": "causes", "negated": False, "causal_language": "direct_causal", "hedge": None,
+            "source": "this_study", "sentence_id": "abc-1-1", "sentence": "S1.",
+            "cause": DITCH_BLOCKING, "effect": WATER_TABLE}
+    claims = [{**base, "amount": "moderate"}, {**base, "amount": "heavy"}, {**base, "amount": "heavy"}]
+    stats = camo.build_graph(graph, claims)
+    assert stats["edges"] == 2  # two levels; the exact repeat still merges
+    assert ["amount: moderate" in graph["edges"][0]["annotation_notes"],
+            "amount: heavy" in graph["edges"][1]["annotation_notes"]] == [True, True]
+    sentence = {"extract": {"claims": [{**c, "id": f"abc-1-1-c{k}"} for k, c in enumerate(claims, 1)]}}
+    assert len(score.run_edges(sentence)) == 2
 
 
 def test_page_shows_extract_stage(run_corpus, tmp_path, monkeypatch):
@@ -927,3 +973,57 @@ def test_cli_graph_sidebar_uses_run_output(run_corpus, tmp_path, monkeypatch):
                      "--annotations", str(ann)]) == 0
     html = (out / "PEAT01" / "PEAT01.html").read_text()
     assert 'class="badge gold"' in html and '2 <span class="of">/ 3' in html
+
+
+HAND_YAML = """\
+format: "interstitial-camo-graphs/1"
+article: "PEAT01"
+graphs:
+  - finding_id: "f1"
+    sentence_id: "SID"
+    sentence: "Blocking ditches raised the water table."
+    graph:
+      nodes:
+        - {id: "n1", name: "ditch blocking", entity_type: "management_intervention", entity_term: "ditch blocking",
+           state_or_change_qualifier: "occurred"}
+        - {id: "n2", name: "water table level", entity_type: "environmental_variable", entity_term: "water table",
+           measured_attribute: "level", state_or_change_qualifier: "increased"}
+      edges:
+        - {id: "e1", subject: "n1", predicate: "causes", object: "n2", causal_language: "direct_causal",
+           dose_level: "high", dose: {verbatim: "every 50 m"}}
+"""
+
+
+def test_hand_annotate_writes_form_and_resumes(run_corpus, tmp_path):
+    from ecolink import annotate
+
+    out = tmp_path / "out"
+    args = ["hand-annotate", "PEAT01", "--corpus", str(run_corpus), "-o", str(out),
+            "--annotations", str(tmp_path / "ann"), "--no-open"]
+    assert cli.main(args) == 0
+    page = (out / "PEAT01" / "PEAT01.annotate.html").read_text()
+    assert "Blocking ditches in peat" in page and '"findings": []' in page
+    sents = json.loads(page.split("const D = ", 1)[1].split(";\nconst KEY", 1)[0])["sentences"]
+    assert sents and all(s["id"].count("-") == 2 for s in sents)  # same IDs as `ecolink run`
+    assert (out / "docids.json").is_file()
+
+    gold = tmp_path / "ann" / "gold"
+    gold.mkdir(parents=True)
+    (gold / "PEAT01.yaml").write_text(HAND_YAML.replace("SID", sents[0]["id"]))
+    assert cli.main(args) == 0  # an existing gold file is loaded into the form
+    page = (out / "PEAT01" / "PEAT01.annotate.html").read_text()
+    (f,) = json.loads(page.split("const D = ", 1)[1].split(";\nconst KEY", 1)[0])["findings"]
+    (e,) = f["edges"]
+    assert e["cause"] == {"entity": "ditch blocking", "attribute": "", "type": "management_intervention",
+                          "change": "occurred"}
+    assert e["effect"]["attribute"] == "level" and e["dose_level"] == "high" and e["amount"] == "every 50 m"
+    assert cli.main(args + ["--fresh"]) == 0
+    assert '"findings": []' in (out / "PEAT01" / "PEAT01.annotate.html").read_text()
+
+
+def test_hand_annotation_yaml_is_read_by_the_scorer(tmp_path):
+    p = tmp_path / "x.yaml"
+    p.write_text(HAND_YAML)
+    ((fid, text, graph),) = score.reference_graphs(p)
+    (edge,) = score.reference_edges(graph)
+    assert (fid, edge.cause, edge.effect, edge.change) == ("f1", "ditch blocking", "water table level", "increased")

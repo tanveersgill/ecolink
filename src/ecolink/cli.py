@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from ecolink import __version__, annotations, corpus, intermediate, llm, render, taxa
+from ecolink import __version__, annotations, corpus, intermediate, llm, render, score, taxa
 from ecolink.doctable import DocTable
 from ecolink.pipeline import default_pipeline, extraction_pipeline, stderr_progress
 
@@ -95,7 +95,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     client = None
     if not args.no_llm:
         try:
-            client = llm.BrineClient.from_env(model=args.model, thinking=args.thinking)
+            client = llm.BrineClient.from_env(model=args.model, provider=args.provider, thinking=args.thinking)
         except llm.LLMError as exc:
             print(f"ecolink: {exc}", file=sys.stderr)
             return 2
@@ -216,8 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--extract-batch-size", type=positive_int, default=6,
                    help="sentences per request in the extract stage (default: 6; replies are long)")
     r.add_argument("--workers", type=positive_int, default=4, help="concurrent LLM requests (default: 4)")
+    r.add_argument("--provider", default=None, choices=("brine", "regolo"),
+                   help="LLM endpoint (default: $ECOLINK_PROVIDER or brine); regolo needs REGOLO_API_KEY")
     r.add_argument("--model", default=None,
-                   help=f"model name on Brine (default: $BRINE_MODEL or {llm.DEFAULT_MODEL})")
+                   help=f"model name (default: $BRINE_MODEL or {llm.DEFAULT_MODEL} on brine, "
+                        f"$REGOLO_MODEL or {llm.REGOLO_MODEL} on regolo)")
     r.add_argument("--thinking", action="store_true", help="let Qwen3 think before answering (slower)")
     r.add_argument("--doc-table", default=None, help="document-ID table (default: <out>/docids.json)")
     r.add_argument("--no-llm", action="store_true", help="preprocessing only: skip the LLM stages")
@@ -228,7 +231,87 @@ def build_parser() -> argparse.ArgumentParser:
                         "the existing claims file instead of re-run, e.g. --reuse causal to re-run only the "
                         "later stages. Sentences whose text changed, or that failed before, are re-run.")
     r.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("score", help="score runs against reference annotations (edge level, same sentence)")
+    s.add_argument("paper", nargs="?", help="paper slug (default: every paper with a reference and a run)")
+    s.add_argument("--corpus", default=str(corpus.DEFAULT_CORPUS), help="corpus directory (default: ./corpus)")
+    s.add_argument("-o", "--out", default="out", help="output root with <slug>/<slug>.claims.json (default: ./out)")
+    s.add_argument("--annotations", default=str(annotations.DEFAULT_DIR),
+                   help="reference annotations dir with gold/ and silver/ (default: ./annotations)")
+    s.add_argument("-v", "--verbose", action="store_true", help="per-finding edges (+ matched, - missed, ? extra)")
+    s.add_argument("--json", default=None, help="also write the summaries to this JSON file")
+    s.set_defaults(func=cmd_score)
+
+    h = sub.add_parser("hand-annotate",
+                       help="write an HTML form for annotating a paper by hand; it builds the gold YAML")
+    h.add_argument("paper", help="paper path, filename or slug")
+    h.add_argument("--corpus", default=str(corpus.DEFAULT_CORPUS), help="corpus directory (default: ./corpus)")
+    h.add_argument("-o", "--out", default="out",
+                   help="output root; the form goes to <out>/<slug>/<slug>.annotate.html (default: ./out)")
+    h.add_argument("--annotations", default=str(annotations.DEFAULT_DIR),
+                   help="annotations dir; an existing gold/<slug>.yaml is loaded into the form (default: ./annotations)")
+    h.add_argument("--resume", default=None, help="load this YAML (written by the form) instead of the gold file")
+    h.add_argument("--fresh", action="store_true", help="start empty even if a gold file exists")
+    h.add_argument("--annotator", default="", help="your name or initials, recorded on every edge")
+    h.add_argument("--no-open", action="store_true", help="don't open the form in the browser")
+    h.set_defaults(func=cmd_hand_annotate)
     return parser
+
+
+def cmd_hand_annotate(args: argparse.Namespace) -> int:
+    from ecolink import annotate
+
+    try:
+        paper = corpus.load(args.paper, Path(args.corpus))
+    except corpus.PaperNotFound as exc:
+        print(f"ecolink: {exc}", file=sys.stderr)
+        return 2
+    table = DocTable.load(Path(args.out) / "docids.json")  # same doc IDs, so the same sentence IDs as `run`
+    table.register_corpus(corpus.load_index(Path(args.corpus)))
+    sents = annotate.sentences(paper, table)
+    table.save()
+    resume = Path(args.resume) if args.resume else Path(args.annotations) / "gold" / f"{paper.slug}.yaml"
+    findings = []
+    if args.resume and not resume.is_file():
+        print(f"ecolink: no such file: {resume}", file=sys.stderr)
+        return 2
+    if resume.is_file() and not args.fresh:
+        findings = annotate.load_findings(resume)
+    out_dir = paper_dir(args.out, paper.slug)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    page = out_dir / f"{paper.slug}.annotate.html"
+    page.write_text(annotate.render_form(paper, sents, findings, args.annotator), encoding="utf-8")
+    print(f"{paper.slug}: {paper.title}")
+    print(f"  {len(sents)} sentences" + (f"; loaded {len(findings)} annotated sentences from {resume}" if findings else ""))
+    print(f"  wrote {page}")
+    print(f"  save the YAML from the bottom of the page as {Path(args.annotations) / 'gold' / (paper.slug + '.yaml')}")
+    if not args.no_open:
+        subprocess.Popen(["xdg-open", str(page)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    root = Path(args.annotations)
+    if args.paper:
+        slugs = [corpus.load(args.paper, Path(args.corpus)).slug]
+    else:  # every paper with a reference and a run
+        slugs = sorted({p.stem for kind in annotations.KINDS for p in (root / kind).glob("*.yaml")})
+    results = {}
+    for slug in slugs:
+        claims_path = paper_dir(args.out, slug) / f"{slug}.claims.json"
+        if not claims_path.is_file():
+            print(f"{slug}: no run output ({claims_path}); run `ecolink run {slug}` first")
+            continue
+        sc = score.score(slug, claims_path, root)
+        if sc is None:
+            print(f"{slug}: no reference in {root}/gold or {root}/silver")
+            continue
+        print(f"{slug}: " + score.report(sc, verbose=args.verbose))
+        results[slug] = sc.summary()
+    if args.json:
+        Path(args.json).write_text(json.dumps(results, indent=1), encoding="utf-8")
+        print(f"wrote {args.json}")
+    return 0 if results else 1
 
 
 def main(argv: list[str] | None = None) -> int:
