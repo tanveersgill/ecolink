@@ -6,6 +6,16 @@ from pathlib import Path
 
 import pytest
 
+from ecolink import taxa
+
+FAKE_NCBITAXON = {"sphagnum fuscum": "NCBITaxon:1", "carex aquatilis": "NCBITaxon:2"}
+
+
+@pytest.fixture(autouse=True)
+def no_ols(monkeypatch):
+    """Tests never reach OLS4: species lookups answer from FAKE_NCBITAXON."""
+    monkeypatch.setattr(taxa.OLSLookup, "__call__", lambda self, name: FAKE_NCBITAXON.get(name.lower()))
+
 
 @pytest.fixture
 def tiny_corpus(tmp_path: Path) -> Path:

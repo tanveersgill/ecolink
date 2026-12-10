@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ecolink import annotations, cli, corpus, llm
+from ecolink import annotations, camo, cli, corpus, llm, taxa
 from ecolink.citations import Citations, parse_reference, parse_references
 from ecolink.doctable import DocTable, keys_for
 from ecolink.pipeline import DetectCausal, extraction_pipeline
@@ -71,6 +71,13 @@ def run_corpus(tmp_path: Path) -> Path:
     return c
 
 
+DITCH_BLOCKING = {"entity": "ditch blocking", "entity_type": "management_intervention", "attribute": None,
+                  "change": "occurred"}
+WATER_TABLE = {"entity": "water table", "entity_type": "environmental_variable", "attribute": "level",
+               "change": "increased"}
+CH4 = {"entity": "CH4", "entity_type": "environmental_variable", "attribute": "flux", "change": "increased"}
+
+
 class FakeClient:
     """Says every sentence mentioning 'water table' or 'increased' is causal."""
 
@@ -80,11 +87,14 @@ class FakeClient:
         self.calls: list[int] = []
         self.filter_calls: list[int] = []
         self.filter_prompts: list[str] = []
+        self.extract_calls: list[int] = []
         self.bad_replies = bad_replies
 
     def complete(self, system: str, user: str, schema=None) -> str:
         if system == llm.FILTER_SYSTEM:
             return self._filter(user)
+        if system == llm.EXTRACT_SYSTEM:
+            return self._extract(user)
         self.schema = schema
         lines = [ln for ln in user.splitlines()[1:] if ln.strip()]
         self.calls.append(len(lines))
@@ -98,6 +108,24 @@ class FakeClient:
                        else "maybe" if "Sphagnum" in text else "no")
             results.append({"n": int(n), "verdict": verdict, "cues": ["raises"] if verdict != "no" else []})
         return "<think>ok</think>```json\n" + json.dumps({"results": results}) + "\n```"
+
+    def _extract(self, user: str) -> str:
+        """Ditch blocking -> water table for water-table sentences (cited_work when 'found
+        that', then water table -> CH4 flux); no claims for anything else."""
+        texts = [ln.split(": ", 1)[1] for ln in user.splitlines() if ln.startswith("Sentence: ")]
+        self.extract_calls.append(len(texts))
+        results = []
+        for n, text in enumerate(texts, 1):
+            claims = []
+            if "found that" in text:
+                claims.append({"cause": WATER_TABLE, "predicate": "causes", "effect": CH4, "negated": False,
+                               "causal_language": "direct_causal", "hedge": None, "source": "cited_work"})
+            elif "water table" in text:
+                claims.append({"cause": DITCH_BLOCKING, "predicate": "causes", "effect": WATER_TABLE,
+                               "negated": False, "causal_language": "direct_causal", "hedge": None,
+                               "source": "this_study"})
+            results.append({"n": n, "claims": claims})
+        return json.dumps({"results": results})
 
     def _filter(self, user: str) -> str:
         """Keeps water-table sentences (cited_work when 'found that'), rejects the rest as vague."""
@@ -416,12 +444,12 @@ def test_parse_filter_reply():
 
 def test_filter_prompt_gives_section_and_previous_sentence(run_corpus):
     client = FakeClient()
-    ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
+    ctx = extraction_pipeline(DocTable(), client, filter=True).run(corpus.load("PEAT01", run_corpus))
     prompt = client.filter_prompts[0]
     assert "Section: 1. Introduction" in prompt
     assert "Before: (start of section)\nSentence: Ditch blocking raises" in prompt
     assert "Before: Rewetting is common" in prompt  # context is the previous sentence, even a "no" one
-    assert ctx.log[-1] == "filter"
+    assert ctx.log[-4:] == ["filter", "extract", "ontology", "build"]
 
 
 def test_filter_failure_keeps_the_sentence(run_corpus):
@@ -429,10 +457,228 @@ def test_filter_failure_keeps_the_sentence(run_corpus):
         def _filter(self, user):
             return "not json"
 
-    ctx = extraction_pipeline(DocTable(), BrokenFilter()).run(corpus.load("PEAT01", run_corpus))
+    ctx = extraction_pipeline(DocTable(), BrokenFilter(), filter=True).run(corpus.load("PEAT01", run_corpus))
     f = ctx.sentences[0].annotations["filter"]
     assert f["keep"] is None and "JSON" in f["error"]
     assert annotations.kept({"filter": f})  # a failed filter doesn't drop the claim
+
+
+def test_filter_is_off_by_default(run_corpus, tmp_path, monkeypatch, capsys):
+    client = FakeClient()
+    ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
+    assert ctx.log[-4:] == ["causal", "extract", "ontology", "build"] and client.filter_calls == []
+    assert client.extract_calls == [3]  # all yes/maybe sentences, nothing filtered out
+    assert not any("filter" in s.annotations for s in ctx.sentences)
+    monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: client))
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(tmp_path)]) == 0
+    printed = capsys.readouterr().out
+    assert "causal: 2 yes" in printed and "filter:" not in printed and client.filter_calls == []
+
+
+def test_parse_extract_reply_normalises_claims():
+    soil = {"entity": " soil ", "entity_type": "environmental_variable", "attribute": "", "change": None}
+    reply = json.dumps({"results": [
+        {"n": 2, "claims": []},
+        {"n": 1, "claims": [
+            # null result written half-way: negated without no_relationship, no change on the effect
+            {"cause": DITCH_BLOCKING, "predicate": "CAUSES", "effect": soil, "negated": True,
+             "causal_language": "direct_causal", "hedge": " ", "source": "this_study"},
+            {"cause": {"entity": ""}, "predicate": "causes", "effect": soil},  # no cause: dropped
+            {"cause": DITCH_BLOCKING, "predicate": "teleports", "effect": WATER_TABLE, "negated": False,
+             "causal_language": "uncertain_causal", "hedge": "may", "source": "somewhere"}]}]})
+    first, second = llm.parse_extract_reply(reply, 2)
+    assert second == {"claims": [], "dropped": 0}
+    assert first["dropped"] == 1
+    null, odd = first["claims"]
+    assert null["negated"] and null["causal_language"] == "no_relationship"
+    assert null["effect"] == {"entity": "soil", "entity_type": "environmental_variable", "attribute": None,
+                              "change": "unchanged"}
+    assert null["predicate"] == "causes" and null["hedge"] is None
+    assert odd["predicate"] == "causes" and odd["source"] is None and odd["hedge"] == "may"
+    assert (odd["amount"], odd["condition"], odd["compared_to"]) == (None, None, None)
+
+
+def test_parse_extract_keeps_amount_condition_comparison():
+    reply = json.dumps({"results": [{"n": 1, "claims": [
+        {"cause": DITCH_BLOCKING, "predicate": "causes", "effect": WATER_TABLE, "negated": False,
+         "causal_language": "direct_causal", "hedge": None, "amount": " every 50 m ", "condition": "in spring",
+         "compared_to": "", "source": "this_study"}]}]})
+    (r,) = llm.parse_extract_reply(reply, 1)
+    c = r["claims"][0]
+    assert (c["amount"], c["condition"], c["compared_to"]) == ("every 50 m", "in spring", None)
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    camo.build_graph(graph, [{**c, "sentence_id": "x"}])
+    notes = graph["edges"][0]["annotation_notes"]
+    assert "amount: every 50 m" in notes and "condition: in spring" in notes and "compared to" not in notes
+    with pytest.raises(ValueError, match="missing sentences"):
+        llm.parse_extract_reply(json.dumps({"results": [{"n": 1, "claims": []}]}), 2)
+
+
+def test_extract_schema_uses_schema_vocabulary():
+    schema = llm.EXTRACT_SCHEMA["properties"]["results"]["items"]["properties"]["claims"]["items"]
+    assert set(llm.ENTITY_TYPES) == set(camo.ENTITY_TYPES)
+    assert set(llm.EXTRACT_PREDICATES) <= set(camo.PREDICATE_SIGN)
+    assert set(llm.EXTRACT_CHANGES) <= set(camo.ROSETTA_PREFIX)
+    assert set(schema["required"]) == set(schema["properties"])  # strict mode wants every key required
+
+
+def test_extract_skips_failed_and_rejected_and_numbers_claims(run_corpus):
+    class BrokenExtract(FakeClient):
+        def _extract(self, user):
+            return "not json"
+
+    ctx = extraction_pipeline(DocTable(), BrokenExtract()).run(corpus.load("PEAT01", run_corpus))
+    r = ctx.sentences[0].annotations["extract"]
+    assert r["claims"] is None and "JSON" in r["error"]
+    assert ctx.graph["edges"] == [] and ctx.info["build"]["claims"] == 0
+
+    ctx = extraction_pipeline(DocTable(), FakeClient(), extract_batch_size=1).run(corpus.load("PEAT01", run_corpus))
+    assert [c["id"] for c in ctx.sentences[0].annotations["extract"]["claims"]] == [ctx.sentences[0].id + "-c1"]
+    assert "extract" not in ctx.sentences[2].annotations  # stage 1 said no
+
+
+def test_build_graph_projects_this_study_claims():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    base = {"predicate": "causes", "negated": False, "causal_language": "direct_causal", "hedge": None,
+            "source": "this_study", "sentence_id": "abc-1-1", "sentence": "S1."}
+    claims = [
+        {**base, "id": "abc-1-1-c1", "cause": DITCH_BLOCKING, "effect": WATER_TABLE},
+        {**base, "id": "abc-1-1-c2", "cause": DITCH_BLOCKING, "effect": WATER_TABLE},  # same arrow, same sentence
+        {**base, "id": "abc-1-2-c1", "cause": DITCH_BLOCKING, "effect": WATER_TABLE, "sentence_id": "abc-1-2",
+         "sentence": "S2.", "causal_language": "uncertain_causal", "hedge": "may"},
+        {**base, "id": "abc-1-3-c1", "cause": {**WATER_TABLE, "entity": "Water Table"}, "effect": CH4,
+         "negated": True, "causal_language": "no_relationship"},
+        {**base, "cause": WATER_TABLE, "effect": CH4, "source": "cited_work"},
+        {**base, "cause": WATER_TABLE, "effect": CH4, "source": "background"},
+    ]
+    stats = camo.build_graph(graph, claims, annotator="fake")
+    assert stats == {"claims": 6, "this_study": 4, "skipped": {"cited_work": 1, "background": 1},
+                     "nodes": 3, "edges": 3, "nodes_with_ids": 0}
+    names = [n["name"] for n in graph["nodes"]]
+    assert names == ["ditch blocking", "water table level", "CH4 flux"]  # "Water Table" merged
+    wt = graph["nodes"][1]
+    assert wt == {"id": wt["id"], "name": "water table level", "entity_type": "environmental_variable",
+                  "entity_term": "water table", "measured_attribute": "level", "state_or_change_qualifier": "increased"}
+    assert wt["id"].startswith("causal_mosaic:water_table_level_increased_")
+    e1, e2, e3 = graph["edges"]
+    assert e1["subject"] == graph["nodes"][0]["id"] and e1["object"] == wt["id"]
+    assert e1["philosophical_accounts"] == ["counterfactual"] and "placeholder" in e1["annotation_notes"]
+    assert e1["annotator"] == "ecolink/fake" and "negated" not in e1
+    assert e2["original_sentence"] == "S2." and "hedge: may" in e2["annotation_notes"]
+    assert e3["negated"] is True and e3["causal_language"] == "no_relationship"
+    assert e3["philosophical_accounts"] == ["regularity"]
+    assert len({e["id"] for e in graph["edges"]}) == 3
+
+
+def test_page_shows_extract_stage(run_corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: FakeClient()))
+    out = tmp_path / "out"
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out)]) == 0
+    assert cli.main(["graph", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "-f", "html"]) == 0
+    html = (out / "PEAT01" / "PEAT01.html").read_text()
+    stage3 = html.split("Stage 3 · extract")[1]
+    assert "2 claims, 1 from this study" in stage3 and "1 sentences with none" in stage3
+    assert "In the graph: 2 nodes, 1 edges" in stage3
+    assert "This study (1)" in stage3 and "Cited work (not in graph) (1)" in stage3
+    assert "ditch blocking" in stage3 and "water table level" in stage3
+    # graph used the run's graph rather than overwriting it with an empty one
+    assert 'class="pane graph-pane"' in html and "Edges (1)" in html
+    assert cli.main(["graph", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "-f", "yaml"]) == 0
+    assert len(yaml.safe_load((out / "PEAT01" / "PEAT01.camo.yaml").read_text())["edges"]) == 1
+
+
+def test_build_graph_fits_schema_rules_on_strength():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    base = {"negated": False, "hedge": None, "source": "this_study", "cause": DITCH_BLOCKING,
+            "effect": WATER_TABLE}
+    camo.build_graph(graph, [
+        {**base, "predicate": "associated_with", "causal_language": "uncertain_causal", "sentence_id": "a"},
+        {**base, "predicate": "causes", "causal_language": "associational", "sentence_id": "b"},
+        {**base, "predicate": "prevents", "causal_language": "uncertain_causal", "sentence_id": "c"},
+    ])
+    got = [(e["predicate"], e["causal_language"], "adjusted" in e["annotation_notes"]) for e in graph["edges"]]
+    assert got == [("associated_with", "associational", True), ("associated_with", "associational", True),
+                   ("prevents", "uncertain_causal", False)]
+
+
+SPECIES_TEXT = """We planted *Sphagnum fuscum* and *Carex aquatilis* next to *Sphagnum* spp. plots.
+S. fuscum cover rose, and C. aquatilis did not. *Sedum acre* grew nearby. Plots were *the end*."""
+
+
+def test_find_species_and_abbreviations():
+    found = taxa.find_species(SPECIES_TEXT)
+    assert found == [{"name": "Sphagnum fuscum", "abbrev": "S. fuscum"},
+                     {"name": "Carex aquatilis", "abbrev": "C. aquatilis"},
+                     {"name": "Sedum acre", "abbrev": None}]  # "S. acre" never written
+    # two species sharing "S. x" can't both own the abbreviation
+    assert [x["abbrev"] for x in taxa.find_species("*Salix nigra* and *Sorbus nigra*; S. nigra grew.")] == [None, None]
+    # a plain (not italic) binomial counts when its abbreviation is used too
+    assert taxa.find_species("Picea mariana grew. Later P. mariana died.")[0]["name"] == "Picea mariana"
+
+
+def test_legend_expand_and_ground():
+    sp = taxa.legend(SPECIES_TEXT, lambda name: {"Sphagnum fuscum": "NCBITaxon:1"}.get(name))
+    assert [x["curie"] for x in sp] == ["NCBITaxon:1", None, None]
+    assert taxa.expand("S. fuscum and C. aquatilis cover", sp) == "Sphagnum fuscum and Carex aquatilis cover"
+    assert taxa.ground("S. fuscum", sp) == "NCBITaxon:1"
+    assert taxa.ground("the Sphagnum  fuscum", sp) == "NCBITaxon:1"
+    assert taxa.ground("competition with S. fuscum", sp) is None  # mentions, but isn't, the species
+    assert taxa.ground("C. aquatilis", sp) is None  # no ID found
+    assert taxa.legend(SPECIES_TEXT, None)[0]["curie"] is None
+
+
+def test_ols_lookup_caches(tmp_path, monkeypatch):
+    monkeypatch.undo()  # the real __call__, with urlopen faked
+    calls = []
+
+    class Reply:
+        def __init__(self, body): self.body = body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, *a): return self.body
+
+    def fake_urlopen(url, timeout):
+        calls.append(url)
+        if "Broken" in url:
+            raise OSError("offline")
+        docs = [{"label": "Sphagnum fuscum", "obo_id": "NCBITaxon:1"}] if "fuscum" in url else []
+        return Reply(json.dumps({"response": {"docs": docs}}).encode())
+
+    monkeypatch.setattr(taxa.urllib.request, "urlopen", fake_urlopen)
+    cache = tmp_path / "c.json"
+    look = taxa.OLSLookup(cache)
+    assert look("Sphagnum fuscum") == "NCBITaxon:1" and look("Nonexistent plant") is None
+    assert look("Broken name") is None and look.failed == ["Broken name"]
+    assert json.loads(cache.read_text()) == {"nonexistent plant": None, "sphagnum fuscum": "NCBITaxon:1"}
+    again = taxa.OLSLookup(cache)
+    assert again("Sphagnum fuscum") == "NCBITaxon:1" and again("Nonexistent plant") is None
+    assert len(calls) == 3  # second lookup object answered from the cache
+
+
+def test_build_graph_uses_ontology_names_and_terms():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    sph = lambda entity, etype: {"entity": entity, "entity_type": etype, "attribute": "cover", "change": "increased"}
+    base = {"predicate": "causes", "negated": False, "causal_language": "direct_causal", "hedge": None,
+            "source": "this_study"}
+    claims = [{**base, "sentence_id": "a", "cause": DITCH_BLOCKING, "effect": sph("S. fuscum", "taxon")},
+              {**base, "sentence_id": "b", "cause": DITCH_BLOCKING, "effect": sph("Sphagnum fuscum", "composite_variable")},
+              {**base, "sentence_id": "c", "cause": DITCH_BLOCKING, "effect": sph("S. fuscum hummocks", "composite_variable")}]
+    entities = {"S. fuscum": {"name": "Sphagnum fuscum", "term": "NCBITaxon:1"},
+                "Sphagnum fuscum": {"name": "Sphagnum fuscum", "term": "NCBITaxon:1"},
+                "S. fuscum hummocks": {"name": "Sphagnum fuscum hummocks", "term": None}}
+    stats = camo.build_graph(graph, claims, entities=entities)
+    assert stats["nodes"] == 3 and stats["nodes_with_ids"] == 1  # both spellings are one taxon node
+    sp, hum = graph["nodes"][1:]
+    assert (sp["name"], sp["entity_term"], sp["entity_type"]) == ("Sphagnum fuscum cover", "NCBITaxon:1", "taxon")
+    assert (hum["name"], hum["entity_term"]) == ("Sphagnum fuscum hummocks cover", "Sphagnum fuscum hummocks")
+
+
+def test_pipeline_ontology_stage(run_corpus):
+    ctx = extraction_pipeline(DocTable(), FakeClient(), lookup=lambda name: None).run(corpus.load("PEAT01", run_corpus))
+    assert ctx.log[-2:] == ["ontology", "build"]
+    onto = ctx.info["ontology"]
+    assert onto["species"] == [] and onto["grounded"] == 0
+    assert onto["entities"]["water table"] == {"name": "water table", "term": None}
 
 
 def test_detect_causal_retries_then_gives_up(run_corpus):
@@ -452,14 +698,19 @@ def test_cli_run(run_corpus, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: client))
     out = tmp_path / "out"
     rc = cli.main(["run", str(run_corpus / "PEAT01.md"), "--corpus", str(run_corpus), "-o", str(out),
-                   "--sentence-batch-size", "2"])
+                   "--sentence-batch-size", "2", "--filter"])
     assert rc == 0
     assert {p.name for p in out.iterdir()} == {"PEAT01", "docids.json"}  # doc table is shared
     assert {p.name for p in (out / "PEAT01").iterdir()} == {"PEAT01.claims.json", "PEAT01.camo.yaml"}
     assert client.calls == [2, 2, 1]
     assert client.filter_calls == [2, 1]  # only the 3 yes/maybe sentences go to the filter
+    assert client.extract_calls == [2]  # the filter rejected the Sphagnum sentence
     claims = json.loads((out / "PEAT01" / "PEAT01.claims.json").read_text())
-    assert claims["format"] == "ecolink-claims" and claims["claims"] == []
+    assert claims["format"] == "ecolink-claims" and claims["format_version"] == 2
+    assert [(c["id"].split("-", 1)[1], c["source"]) for c in claims["claims"]] == [
+        ("2-1-c1", "this_study"), ("2-2-c1", "cited_work")]
+    assert claims["claims"][0]["sentence_id"] == claims["sentences"][0]["id"]
+    assert claims["sentences"][0]["extract"]["claims"][0]["effect"] == WATER_TABLE
     assert claims["pipeline"]["causal"] == {"model": "fake", "sentence_batch_size": 2, "batches": 3,
                                             "sentences": 5, "reused": 0}
     assert claims["pipeline"]["filter"]["sentences"] == 3
@@ -470,19 +721,32 @@ def test_cli_run(run_corpus, tmp_path, monkeypatch, capsys):
     assert "filter" not in claims["sentences"][2]  # stage 1 said no: never filtered
     graph = yaml.safe_load((out / "PEAT01" / "PEAT01.camo.yaml").read_text())
     assert graph["source_document"]["document_id"] == claims["document"]["doc_id"]
-    assert graph["nodes"] == [] and graph["edges"] == []
+    # only the this_study claim is projected
+    assert [n["name"] for n in graph["nodes"]] == ["ditch blocking", "water table level"]
+    (edge,) = graph["edges"]
+    assert edge["predicate"] == "causes" and edge["original_sentence"].startswith("Ditch blocking raises")
+    assert claims["pipeline"]["build"] == {"claims": 2, "this_study": 1, "skipped": {"cited_work": 1},
+                                           "nodes": 2, "edges": 1, "nodes_with_ids": 0}
     printed = capsys.readouterr().out
+    assert "extract: 2 claims from 2 sentences (0 with none, 0 failed)" in printed
+    assert "graph: 2 nodes, 1 edges (this_study claims only)" in printed
     assert "causal: 2 yes, 1 maybe, 2 no, 0 failed" in printed
     assert "filter: 2 kept, 1 rejected (vague_effect 1), 0 failed" in printed
     assert "kept by source: this_study 1, cited_work 1, background 0" in printed
 
-    # --reuse causal: stage 1 comes from the file, only the filter calls the model again
-    client.calls.clear(), client.filter_calls.clear()
-    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal"]) == 0
+    # --reuse causal: stage 1 comes from the file, only the later stages call the model again
+    client.calls.clear(), client.filter_calls.clear(), client.extract_calls.clear()
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal",
+                     "--filter"]) == 0
     assert client.calls == [] and client.filter_calls == [3]
     assert "causal: 2 yes, 1 maybe, 2 no, 0 failed (5 reused)" in capsys.readouterr().out
-    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal,filter"]) == 0
-    assert client.calls == [] and client.filter_calls == [3]  # nothing new
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal,filter",
+                     "--filter"]) == 0
+    assert client.calls == [] and client.filter_calls == [3]  # filter reused...
+    assert client.extract_calls == [2, 2]  # ...but extract wasn't named, so it re-ran
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse",
+                     "causal,filter,extract", "--filter"]) == 0
+    assert client.calls == [] and client.filter_calls == [3] and client.extract_calls == [2, 2]  # nothing new
     assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "nope"]) == 2
 
     # a second run reuses the saved table: same IDs

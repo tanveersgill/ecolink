@@ -12,10 +12,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ecolink import __version__
-from ecolink.pipeline import Context
+from ecolink.pipeline import Context, sentence_claims
 
 FORMAT = "ecolink-claims"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # 2: claims list filled by the extract stage
 
 
 def build(ctx: Context) -> dict[str, Any]:
@@ -49,5 +49,7 @@ def build(ctx: Context) -> dict[str, Any]:
             }
             for s in ctx.sentences
         ],
-        "claims": [],  # TODO: filled by the claim-extraction stages
+        # Flat view of every extracted claim (also stored per sentence under "extract"),
+        # including cited_work/background ones that are not in the CAMO graph.
+        "claims": [{k: v for k, v in c.items() if k != "sentence"} for c in sentence_claims(ctx.sentences)],
     }

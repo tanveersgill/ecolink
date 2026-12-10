@@ -51,7 +51,7 @@ class BrineClient:
     api_key: str
     model: str = DEFAULT_MODEL
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_tokens: int = 4096  # extraction replies (several claims per sentence) run long
     thinking: bool = False
     timeout: float = 300.0  # Brine is shared; a 12-sentence batch can wait minutes under load
 
@@ -273,14 +273,17 @@ FILTER_SCHEMA: dict[str, Any] = {
 }
 
 
+def _context_blocks(items: list[tuple[str, str | None, str]]) -> str:
+    """items: (section title, previous sentence or None, sentence) -> numbered blocks."""
+    return "\n\n".join(f"[{i}] Section: {section or 'unknown'}\n"
+                       f"Before: {before or '(start of section)'}\n"
+                       f"Sentence: {text}"
+                       for i, (section, before, text) in enumerate(items, 1))
+
+
 def filter_prompt(items: list[tuple[str, str | None, str]]) -> str:
     """items: (section title, previous sentence or None, sentence)."""
-    blocks = []
-    for i, (section, before, text) in enumerate(items, 1):
-        blocks.append(f"[{i}] Section: {section or 'unknown'}\n"
-                      f"Before: {before or '(start of section)'}\n"
-                      f"Sentence: {text}")
-    return "Judge only the line marked Sentence; Before is context.\n\n" + "\n\n".join(blocks)
+    return "Judge only the line marked Sentence; Before is context.\n\n" + _context_blocks(items)
 
 
 def parse_filter_reply(reply: str, n: int) -> list[dict[str, Any]]:
@@ -308,6 +311,216 @@ def parse_filter_reply(reply: str, n: int) -> list[dict[str, Any]]:
             "cause": str(item.get("cause") or "").strip(),
             "effect": str(item.get("effect") or "").strip(),
         }
+    missing = [k for k in range(1, n + 1) if k not in by_n]
+    if missing:
+        raise ValueError(f"reply is missing sentences {missing}")
+    return [by_n[k] for k in range(1, n + 1)]
+
+
+# --- stage 3: extract the claims (cause, effect, how) ------------------------
+
+ENTITY_TYPES = ("taxon", "management_intervention", "environmental_variable", "environmental_process",
+                "composite_variable")
+EXTRACT_PREDICATES = ("causes", "contributes_to", "prevents", "enables", "associated_with")
+EXTRACT_CHANGES = ("increased", "decreased", "unchanged", "present", "absent", "introduced", "removed",
+                   "occurred")
+CAUSAL_LANGUAGES = ("direct_causal", "uncertain_causal", "associational", "no_relationship")
+
+EXTRACT_SYSTEM = """\
+You extract causal claims from sentences in ecology and environmental-science papers, for a \
+causal knowledge graph.
+
+Each numbered sentence below was already judged to contain, or possibly contain, a causal claim. \
+For each sentence, list every claim it makes. A claim has one cause, one effect, and how the cause \
+affects the effect. The section and the sentence before are there only to help you understand \
+words like "this" or "these plots"; do not extract claims from them.
+
+For each claim give:
+- cause and effect, each with:
+  - entity: the bare thing, as a short noun phrase in the sentence's own words ("prescribed burning", \
+"native forbs", "soil"). Leave out amounts and levels, places, times and comparison groups (they \
+go in the fields below), and leave out the attribute.
+  - entity_type: taxon (a species or other named taxon), management_intervention (something \
+people do), environmental_variable, environmental_process, or composite_variable (a group of \
+species, or a community measure)
+  - attribute: what is measured about the entity ("cover", "richness", "survival"), or null if \
+nothing is measured, as for most interventions
+  - change: what happened to it: increased, decreased, unchanged, present, absent, introduced, \
+removed, occurred, or null if the sentence doesn't say
+- predicate: causes (the default), contributes_to (one of several causes), prevents, enables, or \
+associated_with (things vary together or differ between groups, with no causal verb)
+- negated: true for a null result ("did not affect", "no difference")
+- causal_language: direct_causal (stated plainly), uncertain_causal (hedged: may, likely, \
+appears, suggests, or a recommendation), associational (comparison or co-occurrence only), or \
+no_relationship (null result)
+- hedge: the hedging words copied from the sentence, or null
+- amount: how much or how strongly the cause was applied or present, in the sentence's words \
+("twice a year", "high intensity", "above 10 cm"), or null
+- condition: where, when or for whom the claim holds ("in dry years", "on north-facing slopes", \
+"for seedlings"), or null
+- compared_to: what the cause or treated group is compared against ("unburned plots", "before \
+restoration"), or null
+- source: this_study (from this paper's data, or the authors' own interpretation, even if they \
+cite support), cited_work (attributed to a cited study; citation markers look like \
+(doc:1a2b3c4d5e)), or background (general knowledge, with no data and no citation)
+
+Rules:
+- One claim per cause-effect pair: "burning reduced shrub and grass cover" is two claims.
+- Put the direction in "change", not in the predicate: "X reduced Y" is cause X, predicate \
+causes, effect Y with change decreased.
+- For a null result, set negated true, causal_language no_relationship, and the effect's change \
+"unchanged".
+- Keep the entity bare: never put an amount, condition, comparison or the attribute inside it. \
+"soil moisture under heavy mulch" is entity "soil", attribute "moisture", amount "heavy".
+- associated_with goes with associational (or no_relationship) language; causes never does.
+- Only extract claims the sentence states. If it states none, give an empty list.
+
+Example:
+Sentence 1: Mulching increased soil moisture but did not affect seedling survival.
+Sentence 2: In dry years, heavy grazing reduced perennial grass cover relative to ungrazed plots.
+{"results": [{"n": 1, "claims": [
+ {"cause": {"entity": "mulching", "entity_type": "management_intervention", "attribute": null, \
+"change": "occurred"},
+  "predicate": "causes",
+  "effect": {"entity": "soil", "entity_type": "environmental_variable", "attribute": "moisture", \
+"change": "increased"},
+  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": null, "condition": null, \
+"compared_to": null, "source": "this_study"},
+ {"cause": {"entity": "mulching", "entity_type": "management_intervention", "attribute": null, \
+"change": "occurred"},
+  "predicate": "causes",
+  "effect": {"entity": "seedlings", "entity_type": "composite_variable", "attribute": "survival", \
+"change": "unchanged"},
+  "negated": true, "causal_language": "no_relationship", "hedge": null, "amount": null, "condition": null, \
+"compared_to": null, "source": "this_study"}]},
+ {"n": 2, "claims": [
+ {"cause": {"entity": "grazing", "entity_type": "management_intervention", "attribute": null, \
+"change": "occurred"},
+  "predicate": "causes",
+  "effect": {"entity": "perennial grasses", "entity_type": "composite_variable", "attribute": "cover", \
+"change": "decreased"},
+  "negated": false, "causal_language": "direct_causal", "hedge": null, "amount": "heavy", \
+"condition": "in dry years", "compared_to": "ungrazed plots", "source": "this_study"}]}]}
+
+Reply with JSON only. Include every sentence number exactly once."""
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+_VARIABLE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "entity": {"type": "string"},
+        "entity_type": {"type": "string", "enum": list(ENTITY_TYPES)},
+        "attribute": _nullable({"type": "string"}),
+        "change": _nullable({"type": "string", "enum": list(EXTRACT_CHANGES)}),
+    },
+    "required": ["entity", "entity_type", "attribute", "change"],
+    "additionalProperties": False,
+}
+
+EXTRACT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"results": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"n": {"type": "integer"}, "claims": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "cause": _VARIABLE_SCHEMA,
+                "predicate": {"type": "string", "enum": list(EXTRACT_PREDICATES)},
+                "effect": _VARIABLE_SCHEMA,
+                "negated": {"type": "boolean"},
+                "causal_language": {"type": "string", "enum": list(CAUSAL_LANGUAGES)},
+                "hedge": _nullable({"type": "string"}),
+                "amount": _nullable({"type": "string"}),
+                "condition": _nullable({"type": "string"}),
+                "compared_to": _nullable({"type": "string"}),
+                "source": {"type": "string", "enum": list(SOURCES)},
+            },
+            "required": ["cause", "predicate", "effect", "negated", "causal_language", "hedge", "amount",
+                         "condition", "compared_to", "source"],
+            "additionalProperties": False,
+        }}},
+        "required": ["n", "claims"],
+        "additionalProperties": False,
+    }}},
+    "required": ["results"],
+    "additionalProperties": False,
+}
+
+
+def extract_prompt(items: list[tuple[str, str | None, str]]) -> str:
+    """items: (section title, previous sentence or None, sentence)."""
+    return "Extract claims from the lines marked Sentence only; Before is context.\n\n" + _context_blocks(items)
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _choice(value: Any, allowed: tuple[str, ...]) -> str | None:
+    v = _text(value)
+    v = v.lower() if v else None
+    return v if v in allowed else None
+
+
+def _variable(item: Any) -> dict[str, Any] | None:
+    if not isinstance(item, dict) or not _text(item.get("entity")):
+        return None
+    return {"entity": _text(item["entity"]),
+            "entity_type": _choice(item.get("entity_type"), ENTITY_TYPES),
+            "attribute": _text(item.get("attribute")),
+            "change": _choice(item.get("change"), EXTRACT_CHANGES)}
+
+
+def parse_claim(item: Any) -> dict[str, Any] | None:
+    """One claim from a reply, normalised; None if it lacks a cause or effect.
+
+    A null result is made consistent both ways (CAMO pairs ``negated: true`` with
+    ``causal_language: no_relationship``), with the effect "unchanged" when no change is given.
+    """
+    if not isinstance(item, dict):
+        return None
+    cause, effect = _variable(item.get("cause")), _variable(item.get("effect"))
+    if cause is None or effect is None:
+        return None
+    language = _choice(item.get("causal_language"), CAUSAL_LANGUAGES)
+    negated = item.get("negated") is True or language == "no_relationship"
+    if negated:
+        language = "no_relationship"
+        effect["change"] = effect["change"] or "unchanged"
+    return {"cause": cause,
+            "predicate": _choice(item.get("predicate"), EXTRACT_PREDICATES) or "causes",
+            "effect": effect,
+            "negated": negated,
+            "causal_language": language or "direct_causal",
+            "hedge": _text(item.get("hedge")),
+            "amount": _text(item.get("amount")),
+            "condition": _text(item.get("condition")),
+            "compared_to": _text(item.get("compared_to")),
+            "source": _choice(item.get("source"), SOURCES)}
+
+
+def parse_extract_reply(reply: str, n: int) -> list[dict[str, Any]]:
+    """Validate a reply to `extract_prompt`; one {claims: [...], dropped: k} per sentence."""
+    obj = parse_json(reply)
+    items = obj.get("results") if isinstance(obj, dict) else obj
+    if not isinstance(items, list):
+        raise ValueError("reply has no results list")
+    by_n: dict[int, dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("claims"), list):
+            continue
+        try:
+            k = int(item.get("n"))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= k <= n:
+            parsed = [parse_claim(c) for c in item["claims"]]
+            claims = [c for c in parsed if c is not None]
+            by_n[k] = {"claims": claims, "dropped": len(parsed) - len(claims)}
     missing = [k for k in range(1, n + 1) if k not in by_n]
     if missing:
         raise ValueError(f"reply is missing sentences {missing}")

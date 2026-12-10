@@ -11,12 +11,12 @@ from pathlib import Path
 
 import yaml
 
-from ecolink import __version__, annotations, corpus, intermediate, llm, render
+from ecolink import __version__, annotations, corpus, intermediate, llm, render, taxa
 from ecolink.doctable import DocTable
 from ecolink.pipeline import default_pipeline, extraction_pipeline, stderr_progress
 
 FORMATS = ("yaml", "svg", "png", "html")
-LLM_STAGES = ("causal", "filter")
+LLM_STAGES = ("causal", "filter", "extract")
 
 
 def paper_dir(out: str | Path, slug: str) -> Path:
@@ -31,12 +31,17 @@ def cmd_graph(args: argparse.Namespace) -> int:
         print(f"ecolink: {exc}", file=sys.stderr)
         return 2
 
-    ctx = default_pipeline().run(paper)
-    graph = ctx.graph
-
     out_dir = paper_dir(args.out, paper.slug)
     out_dir.mkdir(parents=True, exist_ok=True)
     base = out_dir / paper.slug
+    camo_path = base.with_suffix(".camo.yaml")
+    if camo_path.is_file():  # the graph `ecolink run` built
+        graph = yaml.safe_load(camo_path.read_text(encoding="utf-8"))
+        stages = f"from {camo_path.name} (ecolink run)"
+    else:
+        ctx = default_pipeline().run(paper)
+        graph = ctx.graph
+        stages = ", ".join(ctx.log) or "none: no run output, empty graph"
     formats = [f.strip() for f in args.format.split(",") if f.strip()]
     bad = [f for f in formats if f not in FORMATS]
     if bad:
@@ -69,9 +74,8 @@ def cmd_graph(args: argparse.Namespace) -> int:
         written.append(p)
 
     n_nodes, n_edges = len(graph["nodes"]), len(graph["edges"])
-    stages = ", ".join(ctx.log) or "none"
     print(f"{paper.slug}: {paper.title}")
-    print(f"  pipeline stages: {stages}  ->  {n_nodes} nodes, {n_edges} edges")
+    print(f"  graph {stages}  ->  {n_nodes} nodes, {n_edges} edges")
     for p in written:
         print(f"  wrote {p}")
 
@@ -113,7 +117,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     table.register_corpus(corpus.load_index(Path(args.corpus)))
     pipe = extraction_pipeline(table, client, sentence_batch_size=args.sentence_batch_size,
                                workers=args.workers, progress=stderr_progress(paper.slug),
-                               prior=prior, reuse=reuse)
+                               prior=prior, reuse=reuse, filter=args.filter,
+                               extract_batch_size=args.extract_batch_size,
+                               lookup=None if args.offline else taxa.OLSLookup(Path(args.out) / "ncbitaxon_cache.json"))
     try:
         ctx = pipe.run(paper)
     except llm.LLMError as exc:
@@ -137,6 +143,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  causal: {verdicts.count('yes')} yes, {verdicts.count('maybe')} maybe, "
               f"{verdicts.count('no')} no, {verdicts.count(None)} failed{_reused(ctx, 'causal')}")
         judged = [s.annotations["filter"] for s in sents if "filter" in s.annotations]
+    if client is not None and args.filter:
         kept = [f for f in judged if f.get("keep") is True]
         rejected = Counter(f["reason"] for f in judged if f.get("keep") is False)
         sources = Counter(f.get("source") for f in kept)
@@ -144,7 +151,23 @@ def cmd_run(args: argparse.Namespace) -> int:
               + (f" ({', '.join(f'{k} {v}' for k, v in rejected.most_common())})" if rejected else "")
               + f", {sum(1 for f in judged if f.get('keep') is None)} failed{_reused(ctx, 'filter')}")
         print("  kept by source: " + ", ".join(f"{k} {sources.get(k, 0)}" for k in llm.SOURCES))
-    print(f"  graph: {len(ctx.graph['nodes'])} nodes, {len(ctx.graph['edges'])} edges")
+    if client is not None:
+        results = [s.annotations["extract"] for s in sents if "extract" in s.annotations]
+        claims = [c for r in results for c in r.get("claims") or []]
+        by_source = Counter(c.get("source") for c in claims)
+        empty = sum(1 for r in results if r.get("claims") == [])
+        failed = sum(1 for r in results if r.get("claims") is None)
+        print(f"  extract: {len(claims)} claims from {len(results)} sentences "
+              f"({empty} with none, {failed} failed){_reused(ctx, 'extract')}; by source: "
+              + ", ".join(f"{k} {by_source.get(k, 0)}" for k in llm.SOURCES))
+    onto = ctx.info.get("ontology")
+    if onto is not None:
+        sp = onto["species"]
+        print(f"  ontology: {len(sp)} species ({sum(1 for x in sp if x['curie'])} with NCBITaxon IDs"
+              + ("" if onto["lookup"] else ", lookup off") + f"); {onto['grounded']} of "
+              f"{len(onto['entities'])} entity names grounded")
+    print(f"  graph: {len(ctx.graph['nodes'])} nodes, {len(ctx.graph['edges'])} edges"
+          + (" (this_study claims only)" if "build" in ctx.info else ""))
     for p in (claims_path, camo_path, table_path):
         print(f"  wrote {p}")
     return 0
@@ -188,16 +211,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: ./out)")
     r.add_argument("--sentence-batch-size", type=positive_int, default=12,
                    help="sentences per LLM request (default: 12)")
+    r.add_argument("--offline", action="store_true",
+                   help="don't look species up in NCBITaxon (OLS4); cached answers are not used either")
+    r.add_argument("--extract-batch-size", type=positive_int, default=6,
+                   help="sentences per request in the extract stage (default: 6; replies are long)")
     r.add_argument("--workers", type=positive_int, default=4, help="concurrent LLM requests (default: 4)")
     r.add_argument("--model", default=None,
                    help=f"model name on Brine (default: $BRINE_MODEL or {llm.DEFAULT_MODEL})")
     r.add_argument("--thinking", action="store_true", help="let Qwen3 think before answering (slower)")
     r.add_argument("--doc-table", default=None, help="document-ID table (default: <out>/docids.json)")
     r.add_argument("--no-llm", action="store_true", help="preprocessing only: skip the LLM stages")
+    r.add_argument("--filter", action="store_true",
+                   help="also run the stage-2 filter (experimental, off by default: TODO)")
     r.add_argument("--reuse", default="", metavar="STAGES",
                    help=f"comma-separated LLM stages ({','.join(LLM_STAGES)}) whose results are taken from "
                         "the existing claims file instead of re-run, e.g. --reuse causal to re-run only the "
-                        "filter. Sentences whose text changed, or that failed before, are re-run.")
+                        "later stages. Sentences whose text changed, or that failed before, are re-run.")
     r.set_defaults(func=cmd_run)
     return parser
 

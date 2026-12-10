@@ -8,8 +8,9 @@ against the gold/silver reference on top:
     Scores vs reference     claims found, potential, possible false positives, missed
     Preprocessing           doc ID, sections, sentences, references, citations
     Stage 1 · causal        yes / maybe / no / failed sentence lists, with cues
-    Stage 2 · filter        kept by source, rejected by reason, cause -> effect
-    Stage 3 · extraction    not built yet
+    Stage 2 · filter        (parked) kept by source, rejected by reason, cause -> effect
+    Stage 3 · extract       claims per sentence as cause -> effect arrows, grouped by source;
+                            only this_study claims go into the graph on the left
 
 Sentences that a reference finding aligns to carry a tag with the finding ID
 in every list, so a finding can be followed through the stages.
@@ -75,6 +76,9 @@ ul.sents code{font-size:11px;color:#616161;margin-right:4px}
 .chip.ref{background:#ffe082;color:#5d4037;font-weight:600}
 .chip.rej{background:#f5f5f5;color:#616161;border:1px solid #e0e0e0}
 .chip.src{background:#e3f2fd;color:#0d47a1}
+.arrow{font-size:12.5px;margin:3px 0 0 10px;color:#37474f}
+.arrow .pred{color:#1565c0;font-weight:600}
+.arrow.off{color:#9e9e9e}
 .counts{margin:6px 0 10px}
 .counts .chip{font-size:12px;padding:1px 8px}
 """
@@ -312,6 +316,101 @@ def _filter_card(claims: dict[str, Any], refs: _Refs) -> str:
     return _card("Stage 2 · filter", summary, body)
 
 
+def _var(v: dict[str, Any]) -> str:
+    text = " ".join(x for x in (v.get("entity"), v.get("attribute")) if x)
+    change = f' <span class="muted">({escape(v["change"])})</span>' if v.get("change") else ""
+    return f"{escape(text)}{change}"
+
+
+def _arrow(c: dict[str, Any], in_graph: bool) -> str:
+    tags = ""
+    if c.get("negated"):
+        tags += _chip("null result", "rej")
+    lang = c.get("causal_language")
+    if lang in ("uncertain_causal", "associational"):
+        tags += _chip(lang.replace("_", " "), "maybe")
+    if c.get("hedge"):
+        tags += f'<span class="muted">&ldquo;{escape(c["hedge"])}&rdquo;</span>'
+    extra = "; ".join(f"{label} {escape(c[k])}" for k, label in
+                      (("amount", "amount:"), ("condition", "when/where:"), ("compared_to", "vs")) if c.get(k))
+    if extra:
+        tags += f' <span class="muted">[{extra}]</span>'
+    pred = f'<span class="pred">{"NOT " if c.get("negated") else ""}{escape(c.get("predicate") or "?")}</span>'
+    return (f'<div class="arrow{"" if in_graph else " off"}">{_var(c["cause"])} &rarr; {pred} &rarr; '
+            f'{_var(c["effect"])} {tags}</div>')
+
+
+def _extract_card(claims: dict[str, Any], refs: _Refs) -> str:
+    sents = [s for s in claims.get("sentences") or [] if "extract" in s]
+    if not sents:
+        return _card("Stage 3 · extract", "not run", '<p class="empty">No extract results in this run.</p>',
+                     open_=False)
+    groups: dict[str, list[str]] = {k: [] for k in ("this_study", "cited_work", "background", "unlabelled")}
+    empty, failed, n_claims = [], [], 0
+    by_source: dict[str, int] = {}
+    for s in sents:
+        r = s["extract"]
+        if r.get("claims") is None:
+            failed.append(_sentence(s, refs, sub=escape(str(r.get("error")))))
+            continue
+        if not r["claims"]:
+            empty.append(_sentence(s, refs))
+            continue
+        n_claims += len(r["claims"])
+        per: dict[str, list[dict]] = {}
+        for c in r["claims"]:
+            src = c.get("source") or "unlabelled"
+            per.setdefault(src, []).append(c)
+            by_source[src] = by_source.get(src, 0) + 1
+        for src, cs in per.items():
+            arrows = "".join(_arrow(c, src == "this_study") for c in cs)
+            groups[src].append(_sentence(s, refs, sub=arrows))
+    build = (claims.get("pipeline") or {}).get("build") or {}
+    counts = (_chip(f"{n_claims} claims", "yes")
+              + "".join(_chip(f"{SOURCES.get(k, k)} {v}", "src") for k, v in by_source.items())
+              + _chip(f"{len(empty)} sentences with none", "rej")
+              + (_chip(f"{len(failed)} failed", "failed") if failed else ""))
+    graph_line = (f'<p class="muted">In the graph: {build.get("nodes", 0)} nodes, {build.get("edges", 0)} edges '
+                  f'from the {build.get("this_study", 0)} this-study claims. Cited and background claims are '
+                  'listed here (greyed) but not drawn. Required CAMO fields not extracted yet '
+                  '(philosophical accounts, ontology IDs) are placeholders.</p>') if build else ""
+    labels = {"this_study": "This study", "cited_work": "Cited work (not in graph)",
+              "background": "Background (not in graph)", "unlabelled": "No source (not in graph)"}
+    body = ('<p class="muted">Yes/maybe sentences: every claim as cause &rarr; effect, with the change on '
+            'each side, negation, hedging and who makes the claim.</p>'
+            f'{_settings((claims.get("pipeline") or {}).get("extract", {}))}<p class="counts">{counts}</p>'
+            + graph_line
+            + "".join(_group(labels[k], v, open_=(k == "this_study")) for k, v in groups.items())
+            + _group("No claims extracted", empty) + _group("Failed", failed))
+    summary = f"{n_claims} claims, {by_source.get('this_study', 0)} from this study" + (
+        f", {len(failed)} sentences failed" if failed else "")
+    return _card("Stage 3 · extract", summary, body)
+
+
+def _ontology_card(claims: dict[str, Any]) -> str:
+    onto = (claims.get("pipeline") or {}).get("ontology")
+    if not onto:
+        return _card("Ontology", "not run", '<p class="empty">No ontology step in this run.</p>', open_=False)
+    rows = "".join(
+        f'<tr><td><i>{escape(sp["name"])}</i></td><td>{escape(sp.get("abbrev") or "")}</td>'
+        f'<td>{escape(sp["curie"]) if sp.get("curie") else "<span class=muted>not found</span>"}</td></tr>'
+        for sp in onto.get("species") or [])
+    table = (f'<table><tr><th>species</th><th>abbreviation</th><th>NCBITaxon</th></tr>{rows}</table>'
+             if rows else '<p class="empty">No species names found.</p>')
+    ents = onto.get("entities") or {}
+    changed = [f'<li>{escape(raw)} &rarr; {escape(e["name"])}'
+               + (f' <span class="muted">({escape(e["term"])})</span>' if e.get("term") else "") + "</li>"
+               for raw, e in sorted(ents.items()) if e.get("term") or e.get("name") != raw]
+    lookup = onto.get("lookup") or "lookup off: species have no IDs"
+    body = (f'<p class="muted">Species named in the paper ({escape(lookup)}). Abbreviations are written '
+            'out in node names; an entity that is exactly a species gets its NCBITaxon ID as entity_term. '
+            'Other entities keep their text for now.</p>' + table
+            + _group("Entity names changed or grounded", changed))
+    summary = (f'{len(onto.get("species") or [])} species, {onto.get("grounded", 0)} of {len(ents)} '
+               'entity names grounded')
+    return _card("Ontology", summary, body, open_=False)
+
+
 def _stages_pane(comp: Comparison | None, slug: str, title: str) -> str:
     claims = comp.claims if comp else None
     head = f'<h1>{escape(title)}</h1><p class="muted">{escape(slug)} &middot; pipeline output</p>'
@@ -320,12 +419,12 @@ def _stages_pane(comp: Comparison | None, slug: str, title: str) -> str:
         return (f'{head}{ref}<p class="empty">No run output for this paper: run '
                 f'<code>ecolink run {escape(slug)}</code> into the same -o directory.</p>')
     refs = _Refs(comp)
-    later = _card("Stage 3 · extraction", "not built yet",
-                  '<p class="empty">Claim extraction into CAMO nodes and edges is not built yet, '
-                  'so the graph on the left is empty.</p>', open_=False)
+    later = _card("Next · details", "not built yet",
+                  '<p class="empty">Comparator, statistics, dose, mechanism, evidence type and '
+                  'philosophical accounts per edge; ontology IDs for non-species entities.</p>', open_=False)
     stages = ", ".join((claims.get("pipeline") or {}).get("stages") or [])
     return (f'{head}{ref}<p class="muted">Stages run: {escape(stages)}</p>'
-            f'{_preprocessing_card(claims)}{_causal_card(claims, refs)}{_filter_card(claims, refs)}{later}')
+            f'{_preprocessing_card(claims)}{_causal_card(claims, refs)}{_filter_card(claims, refs)}{_extract_card(claims, refs)}{_ontology_card(claims)}{later}')
 
 
 # --- page ---------------------------------------------------------------------

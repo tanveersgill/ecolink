@@ -12,18 +12,25 @@ with the paper's bibliographic metadata.
     cite         parse the reference list, rewrite in-text citations as doc IDs
     segment      split into sentences with IDs <doc-id>-<section>-<sentence>
     causal       LLM pass 1: does each sentence contain a causal claim? (yes / maybe / no)
-    filter       LLM pass 2, on the yes/maybe sentences only: keep the claim if both
-                 ends name an identifiable thing (else vague_cause / vague_effect /
-                 about_the_study); label the source (this_study / cited_work /
-                 background); name the cause and effect
+    filter       (parked, TODO; only with filter=True) LLM pass 2 on the yes/maybe
+                 sentences: keep the claim if both ends name an identifiable thing
+    extract      LLM pass 3, on the yes/maybe sentences (minus any the filter
+                 rejected): every claim as cause -> effect, with entity type,
+                 measured attribute, change, predicate, negation, hedging and
+                 source (this_study / cited_work / background)
+    ontology     no LLM: the paper's species with NCBITaxon IDs (see `taxa`);
+                 each extracted entity gets a display name with abbreviated
+                 species written out, and a CURIE when it is exactly a species
+    build        no LLM: project the this_study claims into CAMO nodes and edges
+                 (see `camo.build_graph`)
 
 LLM stages can reuse results stored in an earlier claims file (`Context.prior`)
 for the stages named in `Context.reuse`, so a prompt change in one stage only
 re-runs that stage.
 
-Still to come: claim extraction (nodes, edges and their annotation layers),
-ontology normalisation, projection of the intermediate claims into CAMO,
-schema validation. `default_pipeline()` (used by `ecolink graph`) has no
+Still to come: a details stage (comparator, statistics, dose, mechanism,
+evidence, philosophical accounts) and ontology IDs for non-taxon entities; until
+then CAMO gets placeholders for the required fields. `default_pipeline()` (used by `ecolink graph`) has no
 stages, so it yields an empty graph.
 """
 
@@ -35,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ecolink import camo, llm, textclean
+from ecolink import camo, llm, taxa, textclean
 from ecolink.citations import Citations, parse_references
 from ecolink.corpus import Paper
 from ecolink.doctable import DocTable
@@ -254,15 +261,7 @@ class FilterClaims(LLMStage):
                 if llm.verdict_of(s.annotations.get(self.source_stage)) in ("yes", "maybe")]
 
     def prompt(self, ctx: Context, batch: list[Sentence]) -> str:
-        titles = {sec.number: sec.title for sec in (ctx.cleaned.sections if ctx.cleaned else [])}
-        position = {s.id: i for i, s in enumerate(ctx.sentences)}
-        items = []
-        for s in batch:
-            i = position[s.id]
-            prev = ctx.sentences[i - 1] if i > 0 else None
-            before = prev.text if prev is not None and prev.section == s.section else None
-            items.append((titles.get(s.section, ""), before, s.text))
-        return llm.filter_prompt(items)
+        return llm.filter_prompt(context_items(ctx, batch))
 
     def parse(self, reply: str, n: int) -> list[dict[str, Any]]:
         return llm.parse_filter_reply(reply, n)
@@ -272,6 +271,113 @@ class FilterClaims(LLMStage):
 
     def succeeded(self, result: dict[str, Any] | None) -> bool:
         return bool(result) and isinstance(result.get("keep"), bool)
+
+
+@dataclass
+class ExtractClaims(LLMStage):
+    """LLM pass 3 on the yes/maybe sentences: the claims, as cause -> effect.
+
+    Each sentence gets ``extract: {claims: [...], dropped: k}``; ``dropped`` counts
+    claims in the reply that had no cause or effect. Claim IDs are
+    ``<sentence id>-c<k>``. Sentences the (optional) filter rejected are skipped.
+    Failed batches get ``claims: null`` with the error.
+    """
+
+    name: str = "extract"
+    system: str = llm.EXTRACT_SYSTEM
+    schema: dict[str, Any] | None = field(default_factory=lambda: llm.EXTRACT_SCHEMA)
+    source_stage: str = "causal"
+
+    def select(self, ctx: Context) -> list[Sentence]:
+        return [s for s in ctx.sentences
+                if llm.verdict_of(s.annotations.get(self.source_stage)) in ("yes", "maybe")
+                and (s.annotations.get("filter") or {}).get("keep") is not False]
+
+    def prompt(self, ctx: Context, batch: list[Sentence]) -> str:
+        return llm.extract_prompt(context_items(ctx, batch))
+
+    def parse(self, reply: str, n: int) -> list[dict[str, Any]]:
+        return llm.parse_extract_reply(reply, n)
+
+    def failed_result(self, error: str | None) -> dict[str, Any]:
+        return {"claims": None, "dropped": 0, "error": error}
+
+    def succeeded(self, result: dict[str, Any] | None) -> bool:
+        return bool(result) and isinstance(result.get("claims"), list)
+
+    def run(self, ctx: Context) -> None:
+        super().run(ctx)
+        for s in self.select(ctx):
+            for k, claim in enumerate((s.annotations.get(self.name) or {}).get("claims") or [], 1):
+                claim["id"] = f"{s.id}-c{k}"
+
+
+@dataclass
+class Ontology:
+    """No LLM: species legend with NCBITaxon IDs, and per extracted entity its name and term.
+
+    ``ctx.info["ontology"] = {species: [{name, abbrev, curie}], entities: {raw entity:
+    {name, term}}}``. The extract results themselves are left as the model wrote them.
+    Runs every time (it is cheap with the lookup cache), so ``--reuse causal,extract``
+    re-runs only this and the build.
+    """
+
+    lookup: taxa.Lookup | None = None
+    name: str = "ontology"
+
+    def run(self, ctx: Context) -> None:
+        text = ctx.paper.text
+        refs = ctx.cleaned.references_raw if ctx.cleaned else ""
+        if refs:
+            text = text.replace(refs, "")  # species in reference titles are not the paper's
+        species = taxa.legend(text, self.lookup)
+        entities: dict[str, dict[str, Any]] = {}
+        for claim in sentence_claims(ctx.sentences):
+            for var in (claim["cause"], claim["effect"]):
+                raw = var["entity"]
+                if raw not in entities:
+                    entities[raw] = {"name": taxa.expand(raw, species), "term": taxa.ground(raw, species)}
+        ctx.info["ontology"] = {
+            "lookup": "NCBITaxon via OLS4, exact unique label" if self.lookup else None,
+            "species": species,
+            "entities": entities,
+            "grounded": sum(1 for e in entities.values() if e["term"]),
+        }
+
+
+class BuildGraph:
+    """No LLM: project the extracted this_study claims into the CAMO graph."""
+
+    name = "build"
+
+    def run(self, ctx: Context) -> None:
+        claims = sentence_claims(ctx.sentences)
+        entities = (ctx.info.get("ontology") or {}).get("entities")
+        stats = camo.build_graph(ctx.graph, claims, annotator=ctx.info.get("extract", {}).get("model"),
+                                 entities=entities)
+        ctx.info["build"] = stats
+
+
+def sentence_claims(sentences: list[Sentence]) -> list[dict[str, Any]]:
+    """All extracted claims, flat, each with its sentence ID and text."""
+    out = []
+    for s in sentences:
+        for claim in (s.annotations.get("extract") or {}).get("claims") or []:
+            out.append({**claim, "sentence_id": s.id, "sentence": s.text})
+    return out
+
+
+def context_items(ctx: Context, batch: list[Sentence]) -> list[tuple[str, str | None, str]]:
+    """(section title, previous sentence in the same section or None, sentence) per sentence."""
+    titles = {sec.number: sec.title for sec in (ctx.cleaned.sections if ctx.cleaned else [])}
+    position = {s.id: i for i, s in enumerate(ctx.sentences)}
+    items = []
+    for s in batch:
+        i = position[s.id]
+        prev = ctx.sentences[i - 1] if i > 0 else None
+        before = prev.text if prev is not None and prev.section == s.section else None
+        items.append((titles.get(s.section, ""), before, s.text))
+    return items
 
 
 def stderr_progress(label: str) -> Progress:
@@ -285,10 +391,20 @@ def extraction_pipeline(
     table: DocTable, client: llm.ChatClient | None = None, *, sentence_batch_size: int = 12,
     workers: int = 4, progress: Progress | None = None,
     prior: dict[str, dict[str, Any]] | None = None, reuse: frozenset[str] = frozenset(),
+    filter: bool = False, extract_batch_size: int = 6, lookup: taxa.Lookup | None = None,
 ) -> Pipeline:
-    """Preprocessing + LLM stages. Without a client the LLM stages are skipped."""
+    """Preprocessing + LLM stages. Without a client the LLM stages are skipped.
+
+    TODO: the stage-2 filter is parked (its prompt was shaped on the one gold paper,
+    so it risks overfitting). It only runs when ``filter=True`` (``ecolink run --filter``).
+    """
     stages: list[Stage] = [Register(), Clean(), Cite(), Segment()]
     if client is not None:
         kw = dict(batch_size=sentence_batch_size, workers=workers, progress=progress)
-        stages += [DetectCausal(client, **kw), FilterClaims(client, **kw)]
+        stages.append(DetectCausal(client, **kw))
+        if filter:
+            stages.append(FilterClaims(client, **kw))
+        stages.append(ExtractClaims(client, **{**kw, "batch_size": extract_batch_size}))
+        stages.append(Ontology(lookup))
+        stages.append(BuildGraph())
     return Pipeline(stages=stages, table=table, prior=prior or {}, reuse=reuse)

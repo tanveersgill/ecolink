@@ -19,21 +19,22 @@ the paper, ./out/<slug>/ (change the root with -o); `graph` writes:
 
 Pick outputs with -f, e.g. `-f svg,html`. Add --open to open the result.
 
-The HTML has a sidebar with a GOLD (human) or SILVER (machine) badge and
-counts from the last `ecolink run`:
-  claims found              reference findings whose sentence got "yes" and was
-                            kept by the filter (out of the total)
-  potential claims found    the same for "maybe" (annotators could go either way)
-  possible false positives  kept "yes" sentences from this study that match no
-                            reference finding
-  claims from other work    kept, but from cited work or background (not scored)
-  filtered out              yes/maybe sentences the filter dropped, with reasons;
-                            flags any that match a reference finding
-  missed                    reference findings not found, and at which stage
-Without a reference it shows the plain counts. References live in annotations/gold/<slug>.yaml and
-annotations/silver/<slug>.yaml (gold wins; see annotations/README.md). Run
-`ecolink run <paper>` into the same -o directory first, so the sidebar can
-read <slug>.claims.json.
+The HTML page is split in half. Left: the graph (diagram, node and edge
+tables, YAML). Right: what each pipeline stage produced, read from
+<slug>.claims.json, with scores against a reference on top:
+  scores vs reference   GOLD (human) or SILVER (machine) badge; claims found
+                        (findings whose sentence got "yes"), potential claims
+                        found (same for "maybe"), possible false positives, and
+                        the missed findings with the stage that lost them
+  preprocessing         doc ID, sections, sentences, citations
+  stage 1 causal        sentences by verdict, with cues
+  stage 2 filter        (parked) kept by source, rejected by reason
+  stage 3 extract       claims as cause -> effect arrows, by source
+  ontology              species with NCBITaxon IDs, entity names changed or grounded
+Sentences matching a reference finding carry its ID (e.g. f12) in every list.
+References live in annotations/gold/<slug>.yaml and annotations/silver/<slug>.yaml
+(gold wins; see annotations/README.md). Run `ecolink run <paper>` into the same
+-o directory first: `graph` draws the graph `run` wrote and reads the claims file.
 
 ecolink run
   Needs BRINE_API_KEY (environment or .env); BRINE_URL defaults to
@@ -42,29 +43,46 @@ ecolink run
   DeepSeek-V4-Flash-0731. Replies are schema-constrained JSON, as in
   ../ecoweaver/pipeline/camo_pipeline/llm.py. Options:
     --sentence-batch-size N   sentences per LLM request (default 12)
+    --extract-batch-size N    sentences per extract request (default 6)
+    --offline                 skip the NCBITaxon lookups (species get no IDs)
     --workers N               concurrent LLM requests (default 4)
     --model NAME              Brine model (default $BRINE_MODEL or Qwen3.8-27B)
     --doc-table PATH          document-ID table (default <out>/docids.json)
     --no-llm                  preprocessing only
-    --reuse STAGES            take these LLM stages (causal,filter) from the
-                              existing claims file instead of re-running them,
-                              e.g. --reuse causal to re-run only the filter
+    --filter                  also run the stage-2 filter (experimental, TODO)
+    --reuse STAGES            take these LLM stages (causal,filter,extract) from
+                              the existing claims file instead of re-running
+                              them, e.g. --reuse causal to re-run only extract
   Writes out/<slug>/<slug>.claims.json (intermediate: every sentence with its
-  ID, citations and LLM verdicts), out/<slug>/<slug>.camo.yaml, and updates the
-  shared document-ID table.
+  ID, citations and LLM results, plus a flat "claims" list),
+  out/<slug>/<slug>.camo.yaml, and updates the shared document-ID table.
 
   Stages: register (doc ID) -> clean (markdown -> prose sections, split off
   references) -> cite (in-text citations -> doc:<id>) -> segment (sentence
   IDs <doc-id>-<section>-<sentence>; section = heading number in file order,
   0 = before the first heading) -> causal (LLM pass 1, every sentence: does it
   contain a causal claim? yes / maybe / no, where maybe = annotators could go
-  either way) -> filter (LLM pass 2, yes/maybe sentences only, with the section
+  either way) -> filter (TODO, off by default; `--filter` runs it: LLM pass 2, yes/maybe sentences only, with the section
   title and previous sentence as context: keep the claim if both ends name an
   identifiable thing (taxon, variable, process, intervention), else reject as
   vague_cause / vague_effect / about_the_study; it never re-judges whether
   there is a claim; label the source this_study /
-  cited_work / background; name the cause and effect). Claim extraction and the
-  CAMO projection are TODO.
+  cited_work / background; name the cause and effect) -> extract (LLM pass 3,
+  yes/maybe sentences, same context: every claim as cause -> effect, each side
+  an entity + entity type + measured attribute + change, plus predicate,
+  negation, causal language, hedge words and source this_study / cited_work /
+  background) -> ontology (no LLM: species named in the paper are looked up in
+  NCBITaxon via EBI's OLS4, exact unique match only, cached in
+  <out>/ncbitaxon_cache.json; abbreviations like "S. canadensis" are written out
+  in node names, and an entity that is exactly a species gets its NCBITaxon ID as
+  entity_term) -> build (no LLM: this_study claims become CAMO nodes and edges;
+  nodes merge on entity + attribute + change + type; cited and background claims
+  stay in claims.json only).
+  Not extracted yet, so placeholders in CAMO: entity_term holds the entity text
+  for anything that isn't exactly a species and philosophical_accounts follows a fixed rule
+  (regularity for associations and null results, else counterfactual), noted in
+  each edge's annotation_notes. TODO: a details stage (comparator, statistics,
+  dose, mechanism, evidence type, accounts) and an ontology stage.
 
   Document IDs: 10 hex chars of sha1 of the first match key. The table maps
   every key (doi:..., t:<surname>|<year>|<title words>, raw:..., slug:...) to
