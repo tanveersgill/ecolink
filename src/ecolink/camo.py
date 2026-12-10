@@ -63,6 +63,34 @@ ENTITY_TYPES = (
 
 DIRECTION_STATUSES = ("asserted", "uncertain", "bidirectional", "not_addressed")
 
+# Enums the details stage fills (CAMO 0.10.0). The model picks from these lists; the
+# builder only writes a value that is in them.
+EVIDENCE_TYPES = (
+    "randomized_experiment", "natural_experiment", "quasi_experiment", "observational_longitudinal",
+    "observational_cross_sectional", "mechanistic_study", "structural_equation_model", "meta_analysis",
+    "systematic_review", "modeling_simulation", "expert_judgment", "case_study", "theoretical",
+    "indigenous_knowledge", "practitioner_experience",
+)
+PHILOSOPHICAL_ACCOUNTS = ("counterfactual", "probabilistic", "interventionist", "transmission", "mechanistic",
+                          "regularity", "inus_component", "agency")
+COMPARATOR_TYPES = ("untreated_control", "reference_undisturbed", "pre_treatment_baseline", "alternative_treatment",
+                    "passive_management_arm", "spatial_or_temporal_control", "alternative_dose_level",
+                    "not_reported", "not_applicable")
+DOSE_LEVELS = ("absent", "low", "intermediate", "high", "very_high", "higher_than_comparator",
+               "lower_than_comparator", "not_specified")
+SIGNIFICANCE = ("significant", "not_significant", "marginal", "not_tested", "not_reported")
+ANALYSIS_METHODS = ("anova", "manova", "mixed_model", "regression", "ordination", "multivariate_other",
+                    "nonparametric", "bayesian", "descriptive_only", "not_reported")
+SCOPES = ("assertional", "contingent", "prototypical", "universal", "unclear")
+
+# EvidenceTypeEnum -> DirectionEvidenceEnum, for direction.evidence_for_direction
+DIRECTION_EVIDENCE = {
+    "randomized_experiment": "experimental", "quasi_experiment": "experimental",
+    "mechanistic_study": "experimental", "natural_experiment": "natural_experiment",
+    "structural_equation_model": "structural_model", "observational_longitudinal": "temporal_precedence",
+    "theoretical": "theoretical", "modeling_simulation": "theoretical", "expert_judgment": "theoretical",
+}
+
 Graph = dict[str, Any]
 
 
@@ -97,12 +125,26 @@ def empty_graph(paper: Paper) -> Graph:
 
 # --- claims -> CAMO ----------------------------------------------------------
 
-# Placeholder for the required `philosophical_accounts` until the details stage fills it:
-# a plain association or a null result rests on regularity; a causal claim on counterfactual
-# dependence. Every edge that uses it says so in `annotation_notes`.
+# Fallback for the required `philosophical_accounts` when a claim has no details (the details
+# stage was off or its batch failed): a plain association or a null result rests on regularity;
+# a causal claim on counterfactual dependence. Every edge that uses it says so in `annotation_notes`.
 PLACEHOLDER_ACCOUNTS = {"associational": ["regularity"], "no_relationship": ["regularity"]}
 DEFAULT_ACCOUNTS = ["counterfactual"]
-PLACEHOLDER_NOTE = "philosophical_accounts is a placeholder (ecolink, before the details stage)"
+PLACEHOLDER_NOTE = "philosophical_accounts is a placeholder (ecolink, no details for this claim)"
+
+# Dose words in an extracted `amount` -> DoseLevelEnum, used when the details stage gave none.
+_DOSE_WORDS = (("very high", "very_high"), ("intermediate", "intermediate"), ("moderate", "intermediate"),
+               ("medium", "intermediate"), ("higher", "high"), ("high", "high"), ("heavy", "high"),
+               ("lower", "low"), ("low", "low"), ("light", "low"))
+
+
+def dose_level_from_words(amount: str | None) -> str | None:
+    """'intermediate' -> intermediate, 'heavy grazing' -> high; None when no level word is used."""
+    text = (amount or "").lower()
+    for word, level in _DOSE_WORDS:
+        if re.search(rf"\b{word}\b", text):
+            return level
+    return None
 
 
 def _hash(*parts: Any, n: int = 4) -> str:
@@ -167,8 +209,70 @@ def consistent_strength(predicate: str, language: str) -> tuple[str, str, str | 
     return predicate, language, None
 
 
+def _pick(value: Any, allowed: tuple[str, ...]) -> str | None:
+    return value if isinstance(value, str) and value in allowed else None
+
+
+def detail_slots(claim: dict[str, Any], card: dict[str, Any] | None, mediator_id: str | None,
+                 predicate: str, language: str) -> dict[str, Any]:
+    """CAMO edge slots from a claim's details (details stage) and its extracted context fields.
+
+    - direction: uncertain for hedged claims, else asserted; evidence_for_direction from the
+      evidence type. Not written for plain associations or null results.
+    - strength: significance and analysis method, when the sentence reports a test.
+    - comparator: compared_to (extract) with its comparator_type (details).
+    - dose_level: from details, else from level words in the claim's amount ("intermediate").
+    - mediation: the mediator node and pathway (details).
+    - scope (details); context_dependence: the claim's condition (extract).
+    - evidential_basis: the claim's evidence type (details), else the study card's design;
+      evidence_objects is mechanism when a mediator is named, else correlation.
+    """
+    d = claim.get("details") or {}
+    slots: dict[str, Any] = {}
+    evidence = _pick(d.get("evidence_type"), EVIDENCE_TYPES) or _pick((card or {}).get("study_design"),
+                                                                      EVIDENCE_TYPES)
+    if predicate not in ("associated_with", "correlated_with") and language != "no_relationship":
+        direction = {"status": "uncertain" if language == "uncertain_causal" else "asserted"}
+        if evidence in DIRECTION_EVIDENCE:
+            direction["evidence_for_direction"] = DIRECTION_EVIDENCE[evidence]
+        slots["direction"] = direction
+    significance = _pick(d.get("significance"), SIGNIFICANCE)
+    method = _pick(d.get("analysis_method"), ANALYSIS_METHODS)
+    if significance or method:
+        slots["strength"] = {"status": "explicitly_asserted",
+                             **({"significance": significance} if significance else {}),
+                             **({"analysis_method": method} if method else {})}
+    ctype = _pick(d.get("comparator_type"), COMPARATOR_TYPES)
+    compared_to = claim.get("compared_to")
+    if compared_to or ctype not in (None, "not_reported", "not_applicable"):
+        comparator = {"status": "explicitly_asserted" if compared_to else "implicitly_assumed",
+                      "comparator_type": ctype or "not_reported"}
+        if compared_to:
+            comparator["comparator_description"] = compared_to
+        slots["comparator"] = [comparator]
+    level = _pick(d.get("dose_level"), DOSE_LEVELS)
+    if level in (None, "not_specified"):
+        level = dose_level_from_words(claim.get("amount"))
+    if level:
+        slots["dose_level"] = level
+    if mediator_id:
+        slots["mediation"] = {"status": "explicitly_asserted", "mediator_node_ids": [mediator_id]}
+        if d.get("pathway"):
+            slots["mediation"]["pathway_description"] = d["pathway"]
+    scope = _pick(d.get("scope"), SCOPES)
+    if scope:
+        slots["scope"] = scope
+    if claim.get("condition"):
+        slots["context_dependence"] = {"status": "explicitly_asserted", "scope_conditions": [claim["condition"]]}
+    if evidence:
+        slots["evidential_basis"] = {"evidence_types": [evidence],
+                                     "evidence_objects": ["mechanism" if mediator_id else "correlation"]}
+    return slots
+
+
 def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | None = None,
-                entities: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+                entities: dict[str, dict[str, Any]] | None = None,
+                card: dict[str, Any] | None = None) -> dict[str, Any]:
     """Add nodes and edges for the this_study claims to `graph`; returns counts.
 
     Claims attributed to cited work or background (or without a source) stay in the
@@ -176,7 +280,9 @@ def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | Non
     an edge is one claim, carrying its sentence. Repeats of the same arrow from the same
     sentence become one edge; claims that differ only in amount (one per dose level) stay
     separate edges. `entities` (from the ontology step) maps raw entity text
-    to {name, term}; without it the raw text is used.
+    to {name, term}; without it the raw text is used. A claim's ``details`` (details
+    stage) and the paper's study `card` fill mechanism, evidence and the other slots
+    (see `detail_slots`); a mediator becomes its own node.
     """
     doc_id = (graph.get("source_document") or {}).get("document_id", "")
     nodes: dict[tuple, dict[str, Any]] = {}
@@ -212,20 +318,33 @@ def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | Non
             edge["negated"] = True
         edge["causal_language"] = language
         edge["original_sentence"] = claim.get("sentence", "")
-        edge["philosophical_accounts"] = list(PLACEHOLDER_ACCOUNTS.get(language, DEFAULT_ACCOUNTS))
+        details = claim.get("details") or {}
+        accounts = [a for a in dict.fromkeys(details.get("accounts") or []) if a in PHILOSOPHICAL_ACCOUNTS]
+        edge["philosophical_accounts"] = accounts or list(PLACEHOLDER_ACCOUNTS.get(language, DEFAULT_ACCOUNTS))
+        mediator_id = None
+        if isinstance(details.get("mediator"), str) and details["mediator"].strip():
+            var = resolve({"entity": details["mediator"].strip(), "entity_type": "environmental_process",
+                           "attribute": None, "change": details.get("mediator_change")}, entities)
+            mkey = node_key(var)
+            if mkey not in nodes:
+                nodes[mkey] = make_node(var, doc_id)
+            if nodes[mkey]["id"] not in (subject, obj):
+                mediator_id = nodes[mkey]["id"]
+        edge.update(detail_slots(claim, card, mediator_id, predicate, language))
         if annotator:
             edge["annotator"] = f"ecolink/{annotator}"
-        notes = [PLACEHOLDER_NOTE]
+        notes = [] if accounts else [PLACEHOLDER_NOTE]
         if claim.get("hedge"):
             notes.append(f"hedge: {claim['hedge']}")
         for field_, label in (("amount", "amount"), ("condition", "condition"), ("compared_to", "compared to")):
-            if claim.get(field_):  # kept for the details stage, which maps them to CAMO slots
+            if claim.get(field_):  # verbatim; also mapped to dose_level, context_dependence, comparator
                 notes.append(f"{label}: {claim[field_]}")
         if adjusted:
             notes.append(f"adjusted to fit the schema: {adjusted}")
         if claim.get("id"):
             notes.append(f"claim: {claim['id']}")
-        edge["annotation_notes"] = "; ".join(notes)
+        if notes:
+            edge["annotation_notes"] = "; ".join(notes)
         edges[key] = edge
     graph["nodes"].extend(nodes.values())
     graph["edges"].extend(edges.values())

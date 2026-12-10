@@ -88,6 +88,9 @@ class FakeClient:
         self.filter_calls: list[int] = []
         self.filter_prompts: list[str] = []
         self.extract_calls: list[int] = []
+        self.card_prompts: list[str] = []
+        self.details_calls: list[int] = []
+        self.details_prompts: list[str] = []
         self.bad_replies = bad_replies
 
     def complete(self, system: str, user: str, schema=None) -> str:
@@ -95,6 +98,11 @@ class FakeClient:
             return self._filter(user)
         if system == llm.EXTRACT_SYSTEM:
             return self._extract(user)
+        if system == llm.CARD_SYSTEM:
+            self.card_prompts.append(user)
+            return json.dumps({"study_design": "quasi_experiment", "design_summary": "Blocked vs open ditches."})
+        if system == llm.DETAILS_SYSTEM:
+            return self._details(user)
         self.schema = schema
         lines = [ln for ln in user.splitlines()[1:] if ln.strip()]
         self.calls.append(len(lines))
@@ -125,6 +133,21 @@ class FakeClient:
                                "negated": False, "causal_language": "direct_causal", "hedge": None,
                                "source": "this_study"})
             results.append({"n": n, "claims": claims})
+        return json.dumps({"results": results})
+
+    def _details(self, user: str) -> str:
+        """Every listed claim: no mechanism, evidence from the card, interventionist."""
+        blocks = [b for b in user.split("\n\n") if b.startswith("[")]
+        self.details_calls.append(len(blocks))
+        self.details_prompts.append(user)
+        results = []
+        for n, block in enumerate(blocks, 1):
+            numbers = [int(ln.strip().split(".", 1)[0]) for ln in block.split("Claims:\n", 1)[1].splitlines()]
+            results.append({"n": n, "details": [
+                {"claim": k, "mediator": None, "mediator_change": None, "pathway": None,
+                 "evidence_type": "quasi_experiment", "comparator_type": None, "dose_level": None,
+                 "significance": None, "analysis_method": None, "scope": "assertional",
+                 "accounts": ["interventionist"]} for k in numbers]})
         return json.dumps({"results": results})
 
     def _filter(self, user: str) -> str:
@@ -403,6 +426,21 @@ def test_from_env_regolo_provider(monkeypatch, tmp_path):
         llm.BrineClient.from_env(provider="nope")
 
 
+def test_from_env_openrouter_provider(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for v in ("OPENROUTER_URL", "OPENROUTER_MODEL", "OPENROUTER_API_KEY", "ECOLINK_PROVIDER"):
+        monkeypatch.delenv(v, raising=False)
+    with pytest.raises(llm.LLMError, match="OPENROUTER_API_KEY"):
+        llm.BrineClient.from_env(provider="openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    c = llm.BrineClient.from_env(provider="openrouter")
+    assert (c.base_url, c.model) == ("https://openrouter.ai/api/v1", "qwen/qwen3.8-27b")
+    rec = c._client = _Recorder()
+    c.complete("sys", "user", schema=llm.CAUSAL_SCHEMA)
+    assert rec.kwargs["extra_body"] == {"reasoning": {"enabled": False}, "provider": {"require_parameters": True}}
+    assert rec.kwargs["response_format"]["json_schema"]["schema"] is llm.CAUSAL_SCHEMA
+
+
 def test_detect_causal_sends_schema(run_corpus):
     client = FakeClient()
     ctx = extraction_pipeline(DocTable()).run(corpus.load("PEAT01", run_corpus))
@@ -464,7 +502,7 @@ def test_filter_prompt_gives_section_and_previous_sentence(run_corpus):
     assert "Section: 1. Introduction" in prompt
     assert "Before: (start of section)\nSentence: Ditch blocking raises" in prompt
     assert "Before: Rewetting is common" in prompt  # context is the previous sentence, even a "no" one
-    assert ctx.log[-4:] == ["filter", "extract", "ontology", "build"]
+    assert ctx.log[-6:] == ["filter", "extract", "card", "details", "ontology", "build"]
 
 
 def test_filter_failure_keeps_the_sentence(run_corpus):
@@ -481,7 +519,7 @@ def test_filter_failure_keeps_the_sentence(run_corpus):
 def test_filter_is_off_by_default(run_corpus, tmp_path, monkeypatch, capsys):
     client = FakeClient()
     ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
-    assert ctx.log[-4:] == ["causal", "extract", "ontology", "build"] and client.filter_calls == []
+    assert ctx.log[-6:] == ["causal", "extract", "card", "details", "ontology", "build"] and client.filter_calls == []
     assert client.extract_calls == [3]  # all yes/maybe sentences, nothing filtered out
     assert not any("filter" in s.annotations for s in ctx.sentences)
     monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: client))
@@ -1027,3 +1065,153 @@ def test_hand_annotation_yaml_is_read_by_the_scorer(tmp_path):
     ((fid, text, graph),) = score.reference_graphs(p)
     (edge,) = score.reference_edges(graph)
     assert (fid, edge.cause, edge.effect, edge.change) == ("f1", "ditch blocking", "water table level", "increased")
+
+
+# --- study card and details stage ----------------------------------------------------------
+
+def test_parse_details_reply_normalises():
+    reply = json.dumps({"results": [
+        {"n": 2, "details": [{"claim": 1, "mediator": "", "mediator_change": "increased", "pathway": "stray",
+                              "evidence_type": "made_up", "comparator_type": "untreated_control",
+                              "dose_level": "high", "significance": "significant", "analysis_method": "anova",
+                              "scope": "assertional", "accounts": ["interventionist", "bogus", "interventionist"]}]},
+        {"n": 1, "details": [{"claim": 2, "mediator": "light", "mediator_change": "increased",
+                              "pathway": "more light", "evidence_type": "randomized_experiment",
+                              "accounts": "mechanistic"}, {"claim": "x"}]}]})
+    first, second = llm.parse_details_reply(reply, 2)
+    (d1,) = first["details"]
+    assert (d1["claim"], d1["mediator"], d1["pathway"], d1["evidence_type"]) == (2, "light", "more light",
+                                                                                   "randomized_experiment")
+    assert d1["accounts"] == ["mechanistic"] and d1["comparator_type"] is None
+    (d2,) = second["details"]
+    assert d2["mediator"] is None and d2["pathway"] is None and d2["mediator_change"] is None  # no mediator
+    assert d2["evidence_type"] is None  # not a CAMO evidence type
+    assert d2["accounts"] == ["interventionist"] and d2["dose_level"] == "high"
+    with pytest.raises(ValueError):
+        llm.parse_details_reply(json.dumps({"results": [{"n": 1, "details": []}]}), 2)
+
+
+def test_details_schema_matches_camo_vocabulary():
+    props = llm.DETAILS_SCHEMA["properties"]["results"]["items"]["properties"]["details"]["items"]["properties"]
+    assert set(props["evidence_type"]["anyOf"][0]["enum"]) == set(camo.EVIDENCE_TYPES)
+    assert set(props["accounts"]["items"]["enum"]) == set(camo.PHILOSOPHICAL_ACCOUNTS)
+    assert set(llm.CARD_SCHEMA["properties"]["study_design"]["anyOf"][0]["enum"]) <= set(camo.EVIDENCE_TYPES)
+    assert set(camo.DIRECTION_EVIDENCE) <= set(camo.EVIDENCE_TYPES)
+
+
+def test_build_graph_writes_mechanism_and_evidence():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    base = {"predicate": "causes", "negated": False, "causal_language": "uncertain_causal", "hedge": "may",
+            "source": "this_study", "cause": DITCH_BLOCKING, "effect": WATER_TABLE}
+    full = {"mediator": "drainage", "mediator_change": "decreased", "pathway": "blocking slows drainage",
+            "evidence_type": None, "comparator_type": "untreated_control", "dose_level": None,
+            "significance": "significant", "analysis_method": "anova", "scope": "contingent",
+            "accounts": ["interventionist", "mechanistic"]}
+    claims = [
+        {**base, "sentence_id": "a", "sentence": "S1.", "amount": "intermediate", "condition": "in wet years",
+         "compared_to": "open ditches", "details": full},
+        {**base, "sentence_id": "b", "sentence": "S2.", "causal_language": "direct_causal",
+         "details": {**full, "mediator": None, "pathway": None, "evidence_type": "expert_judgment",
+                     "comparator_type": None, "significance": None, "analysis_method": None,
+                     "scope": "prototypical", "accounts": ["agency"]}},
+        {**base, "sentence_id": "c", "sentence": "S3.", "causal_language": "direct_causal"},  # no details
+    ]
+    stats = camo.build_graph(graph, claims, card={"study_design": "quasi_experiment"})
+    assert stats["nodes"] == 3 and stats["edges"] == 3  # cause, effect and the mediator
+    mediator = graph["nodes"][2]
+    assert (mediator["name"], mediator["entity_type"], mediator["state_or_change_qualifier"]) == (
+        "drainage", "environmental_process", "decreased")
+    e1, e2, e3 = graph["edges"]
+    assert e1["mediation"] == {"status": "explicitly_asserted", "mediator_node_ids": [mediator["id"]],
+                               "pathway_description": "blocking slows drainage"}
+    assert e1["evidential_basis"] == {"evidence_types": ["quasi_experiment"], "evidence_objects": ["mechanism"]}
+    assert e1["direction"] == {"status": "uncertain", "evidence_for_direction": "experimental"}
+    assert e1["comparator"] == [{"status": "explicitly_asserted", "comparator_type": "untreated_control",
+                                 "comparator_description": "open ditches"}]
+    assert e1["dose_level"] == "intermediate"  # from the amount's level word
+    assert e1["strength"] == {"status": "explicitly_asserted", "significance": "significant",
+                              "analysis_method": "anova"}
+    assert e1["context_dependence"] == {"status": "explicitly_asserted", "scope_conditions": ["in wet years"]}
+    assert e1["scope"] == "contingent" and e1["philosophical_accounts"] == ["interventionist", "mechanistic"]
+    assert "placeholder" not in e1["annotation_notes"]
+    assert e2["evidential_basis"] == {"evidence_types": ["expert_judgment"], "evidence_objects": ["correlation"]}
+    assert e2["direction"] == {"status": "asserted", "evidence_for_direction": "theoretical"}
+    assert "mediation" not in e2 and "comparator" not in e2 and e2["philosophical_accounts"] == ["agency"]
+    # no details: the card still gives the evidence type, accounts fall back to the placeholder
+    assert e3["evidential_basis"]["evidence_types"] == ["quasi_experiment"]
+    assert e3["philosophical_accounts"] == ["counterfactual"] and "placeholder" in e3["annotation_notes"]
+
+
+def test_build_graph_skips_direction_for_associations_and_nulls():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    base = {"source": "this_study", "cause": DITCH_BLOCKING, "effect": WATER_TABLE, "hedge": None}
+    camo.build_graph(graph, [
+        {**base, "sentence_id": "a", "predicate": "associated_with", "negated": False,
+         "causal_language": "associational"},
+        {**base, "sentence_id": "b", "predicate": "causes", "negated": True, "causal_language": "no_relationship"},
+    ])
+    assert ["direction" in e for e in graph["edges"]] == [False, False]
+
+
+def test_card_reads_abstract_and_methods_only(run_corpus):
+    client = FakeClient()
+    ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
+    (prompt,) = client.card_prompts
+    assert "closed chambers" in prompt  # methods
+    assert "Ditch blocking raises" not in prompt  # introduction
+    assert ctx.info["card"]["card"] == {"study_design": "quasi_experiment",
+                                        "design_summary": "Blocked vs open ditches."}
+
+
+def test_details_stage_asks_about_this_study_claims_only(run_corpus):
+    client = FakeClient()
+    ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
+    assert client.details_calls == [1]  # the cited_work sentence is not asked about
+    (prompt,) = client.details_prompts
+    assert prompt.startswith("Study design: quasi_experiment. Blocked vs open ditches.")
+    assert "1. ditch blocking (occurred) --causes--> water table level (increased)" in prompt
+    assert "found that" not in prompt
+    assert ctx.info["details"]["claims"] == 1 and ctx.info["details"]["claims_with_details"] == 1
+    (edge,) = ctx.graph["edges"]
+    assert edge["evidential_basis"]["evidence_types"] == ["quasi_experiment"]
+    assert edge["philosophical_accounts"] == ["interventionist"] and edge["scope"] == "assertional"
+
+
+def test_details_stage_drops_answers_about_claims_not_asked(run_corpus):
+    class Chatty(FakeClient):
+        def _details(self, user):
+            reply = json.loads(super()._details(user))
+            reply["results"][0]["details"].append({**reply["results"][0]["details"][0], "claim": 7})
+            return json.dumps(reply)
+
+    ctx = extraction_pipeline(DocTable(), Chatty()).run(corpus.load("PEAT01", run_corpus))
+    (s,) = [s for s in ctx.sentences if "details" in s.annotations]
+    assert [d["claim"] for d in s.annotations["details"]["details"]] == [1]
+
+
+def test_cli_details_reuse_and_no_details(run_corpus, tmp_path, monkeypatch, capsys):
+    client = FakeClient()
+    monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: client))
+    out = tmp_path / "out"
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "card: study design quasi_experiment" in printed
+    assert "details: 1 of 1 this_study claims (0 with a mechanism), 0 sentences failed" in printed
+    claims = json.loads((out / "PEAT01" / "PEAT01.claims.json").read_text())
+    assert claims["claims"][0]["details"]["evidence_type"] == "quasi_experiment"
+    assert "details" not in claims["claims"][1]  # cited_work: never asked
+    # reuse: nothing new is asked
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse",
+                     "causal,extract,card,details"]) == 0
+    assert len(client.card_prompts) == 1 and client.details_calls == [1]
+    assert "(1 reused)" in capsys.readouterr().out
+    # extract re-run with the same claims: details still reused; card not named, so asked again
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal,details"]) == 0
+    assert len(client.card_prompts) == 2 and client.details_calls == [1]
+    # --no-details: no card, no details, placeholder accounts
+    assert cli.main(["run", "PEAT01", "--corpus", str(run_corpus), "-o", str(out), "--reuse", "causal,extract",
+                     "--no-details"]) == 0
+    assert len(client.card_prompts) == 2 and client.details_calls == [1]
+    graph = yaml.safe_load((out / "PEAT01" / "PEAT01.camo.yaml").read_text())
+    (edge,) = graph["edges"]
+    assert "evidential_basis" not in edge and "placeholder" in edge["annotation_notes"]

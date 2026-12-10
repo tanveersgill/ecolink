@@ -52,13 +52,18 @@ ecolink run
   ../ecoweaver/pipeline/camo_pipeline/llm.py. Options:
     --sentence-batch-size N   sentences per LLM request (default 12)
     --extract-batch-size N    sentences per extract request (default 6)
+    --details-batch-size N    sentences per details request (default 4)
+    --no-details              skip the study card and details stage (no mechanism or
+                              evidence in CAMO; accounts fall back to a placeholder)
+    --provider NAME           brine (default), regolo or openrouter (OPENROUTER_API_KEY;
+                              model qwen/qwen3.8-27b, the same model as Brine's default)
     --offline                 skip the NCBITaxon lookups (species get no IDs)
     --workers N               concurrent LLM requests (default 4)
     --model NAME              Brine model (default $BRINE_MODEL or Qwen3.8-27B)
     --doc-table PATH          document-ID table (default <out>/docids.json)
     --no-llm                  preprocessing only
     --filter                  also run the stage-2 filter (experimental, TODO)
-    --reuse STAGES            take these LLM stages (causal,filter,extract) from
+    --reuse STAGES            take these LLM stages (causal,filter,extract,card,details) from
                               the existing claims file instead of re-running
                               them, e.g. --reuse causal to re-run only extract
   Writes out/<slug>/<slug>.claims.json (intermediate: every sentence with its
@@ -79,18 +84,25 @@ ecolink run
   yes/maybe sentences, same context: every claim as cause -> effect, each side
   an entity + entity type + measured attribute + change, plus predicate,
   negation, causal language, hedge words and source this_study / cited_work /
-  background) -> ontology (no LLM: species named in the paper are looked up in
+  background) -> card (LLM, once per paper: the study design, a CAMO evidence type,
+  from the abstract and methods) -> details (LLM pass 4, sentences with this_study
+  claims, same context plus the card: per claim the mechanism (mediator, its
+  change, pathway), evidence type, comparator type, dose level, significance,
+  analysis method, scope and philosophical accounts) -> ontology (no LLM: species named in the paper are looked up in
   NCBITaxon via EBI's OLS4, exact unique match only, cached in
   <out>/ncbitaxon_cache.json; abbreviations like "S. canadensis" are written out
   in node names, and an entity that is exactly a species gets its NCBITaxon ID as
   entity_term) -> build (no LLM: this_study claims become CAMO nodes and edges;
   nodes merge on entity + attribute + change + type; cited and background claims
-  stay in claims.json only).
-  Not extracted yet, so placeholders in CAMO: entity_term holds the entity text
-  for anything that isn't exactly a species and philosophical_accounts follows a fixed rule
-  (regularity for associations and null results, else counterfactual), noted in
-  each edge's annotation_notes. TODO: a details stage (comparator, statistics,
-  dose, mechanism, evidence type, accounts) and an ontology stage.
+  stay in claims.json only; a mediator becomes its own node, referenced by the
+  edge's mediation; camo.detail_slots maps details, the card's design and
+  extract's condition / compared_to / amount to CAMO's mediation,
+  evidential_basis, direction, comparator, dose_level, strength, scope and
+  context_dependence).
+  Still placeholders in CAMO: entity_term holds the entity text for anything that
+  isn't exactly a species; philosophical_accounts falls back to a fixed rule
+  (regularity for associations and null results, else counterfactual) only for
+  claims without details, noted in annotation_notes. TODO: an ontology stage.
 
   Document IDs: 10 hex chars of sha1 of the first match key. The table maps
   every key (doi:..., t:<surname>|<year>|<title words>, raw:..., slug:...) to
@@ -111,8 +123,7 @@ Layout
                              interactive graph, force-graph vendored in render/vendor/, MIT)
   src/ecolink/cli.py         `ecolink` command
 
-Status: no stage emits nodes or edges yet, so every graph is empty
-(bibliographic metadata only). Add a stage by implementing `name` and
-`run(ctx)` and appending it in `extraction_pipeline()`.
+Add a stage by implementing `name` and `run(ctx)` and appending it in
+`extraction_pipeline()`.
 
 Tests: uv run pytest

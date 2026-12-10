@@ -22,10 +22,14 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ecolink import camo as _camo  # CAMO vocabulary for the details stage; camo does not import llm
+
 DEFAULT_URL = "https://brine.sharcnet.ca"
 DEFAULT_MODEL = "Qwen3.8-27B"
 REGOLO_URL = "https://api.regolo.ai/v1"
 REGOLO_MODEL = "qwen3.8-27b"
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_MODEL = "qwen/qwen3.8-27b"  # the same model as Brine's default
 
 
 class LLMError(RuntimeError):
@@ -67,11 +71,13 @@ class BrineClient:
 
     @classmethod
     def from_env(cls, model: str | None = None, provider: str | None = None, **kwargs: Any) -> BrineClient:
-        """Client for `provider` (brine or regolo; default $ECOLINK_PROVIDER, else brine).
+        """Client for `provider` (brine, regolo or openrouter; default $ECOLINK_PROVIDER, else brine).
 
-        brine:  $BRINE_URL / $BRINE_URI, $BRINE_API_KEY, $BRINE_MODEL (default Qwen3.8-27B)
-        regolo: $REGOLO_URL (default https://api.regolo.ai/v1), $REGOLO_API_KEY,
-                $REGOLO_MODEL (default qwen3.8-27b, the same model as Brine's default)
+        brine:      $BRINE_URL / $BRINE_URI, $BRINE_API_KEY, $BRINE_MODEL (default Qwen3.8-27B)
+        regolo:     $REGOLO_URL (default https://api.regolo.ai/v1), $REGOLO_API_KEY,
+                    $REGOLO_MODEL (default qwen3.8-27b, the same model as Brine's default)
+        openrouter: $OPENROUTER_URL (default https://openrouter.ai/api/v1), $OPENROUTER_API_KEY,
+                    $OPENROUTER_MODEL (default qwen/qwen3.8-27b, the same model as Brine's default)
         """
         from dotenv import find_dotenv, load_dotenv
 
@@ -84,8 +90,14 @@ class BrineClient:
                 raise LLMError("REGOLO_API_KEY must be set (environment or .env)")
             return cls(base_url=base, api_key=key,
                        model=model or os.environ.get("REGOLO_MODEL") or REGOLO_MODEL, **kwargs)
+        if provider == "openrouter":
+            key = os.environ.get("OPENROUTER_API_KEY")
+            if not key:
+                raise LLMError("OPENROUTER_API_KEY must be set (environment or .env)")
+            return cls(base_url=os.environ.get("OPENROUTER_URL") or OPENROUTER_URL, api_key=key,
+                       model=model or os.environ.get("OPENROUTER_MODEL") or OPENROUTER_MODEL, **kwargs)
         if provider != "brine":
-            raise LLMError(f"unknown provider {provider!r}; choose brine or regolo")
+            raise LLMError(f"unknown provider {provider!r}; choose brine, regolo or openrouter")
         base = os.environ.get("BRINE_URL") or os.environ.get("BRINE_URI") or DEFAULT_URL
         key = os.environ.get("BRINE_API_KEY")
         if not key:
@@ -100,7 +112,11 @@ class BrineClient:
         if schema is not None:  # constrained decoding: the reply always matches the schema
             kwargs["response_format"] = {"type": "json_schema",
                                          "json_schema": {"name": "answer", "strict": True, "schema": schema}}
-        if "qwen" in self.model.lower():  # Qwen3 chat template: skip <think> unless asked for
+        if "openrouter.ai" in self.base_url:
+            # OpenRouter's own reasoning switch, and only route to hosts that honour the schema
+            kwargs["extra_body"] = {"reasoning": {"enabled": self.thinking},
+                                    "provider": {"require_parameters": True}}
+        elif "qwen" in self.model.lower():  # Qwen3 chat template: skip <think> unless asked for
             kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": self.thinking}}
         try:
             resp = self._client.chat.completions.create(
@@ -587,6 +603,254 @@ def parse_extract_reply(reply: str, n: int) -> list[dict[str, Any]]:
             parsed = [parse_claim(c) for c in item["claims"]]
             claims = [s for c in parsed if c is not None for s in split_levels(c)]
             by_n[k] = {"claims": claims, "dropped": sum(1 for c in parsed if c is None)}
+    missing = [k for k in range(1, n + 1) if k not in by_n]
+    if missing:
+        raise ValueError(f"reply is missing sentences {missing}")
+    return [by_n[k] for k in range(1, n + 1)]
+
+
+# --- study card: the paper's study design, once per paper ---------------------
+#
+# A claim's evidence type is usually stated in the Methods, pages away from the claim, so the
+# design is read once from the abstract and methods and shown to the details stage. The idea
+# and the design categories follow ../ecoweaver/pipeline (its "paper card").
+
+CARD_SYSTEM = """\
+You summarise the study design of an ecology or environmental-science paper for a causal \
+knowledge graph. You get the paper's title, abstract and methods.
+
+Give:
+- study_design: the kind of study behind the paper's own data:
+  randomized_experiment (treatments assigned at random, in the field or lab), \
+quasi_experiment (treated and control or before and after, without random assignment), \
+natural_experiment (a disturbance or event the researchers did not assign), \
+observational_longitudinal (repeated surveys or monitoring of the same sites over time), \
+observational_cross_sectional (sites surveyed once and compared), \
+mechanistic_study (an experiment that tests a process directly, e.g. physiology), \
+structural_equation_model, meta_analysis, systematic_review, modeling_simulation, \
+case_study (one site described without a comparison), or null if the text does not say.
+- design_summary: one sentence: what was manipulated or compared, where, and what was measured.
+
+Use only what the text says. Reply with JSON only."""
+
+CARD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "study_design": _nullable({"type": "string", "enum": [
+            "randomized_experiment", "quasi_experiment", "natural_experiment", "observational_longitudinal",
+            "observational_cross_sectional", "mechanistic_study", "structural_equation_model", "meta_analysis",
+            "systematic_review", "modeling_simulation", "case_study"]}),
+        "design_summary": {"type": "string"},
+    },
+    "required": ["study_design", "design_summary"],
+    "additionalProperties": False,
+}
+
+CARD_MAX_CHARS = 16000  # abstract + methods; long methods are cut, the design is stated early
+
+
+def card_prompt(title: str, text: str) -> str:
+    return f"Title: {title}\n\nAbstract and methods:\n{text[:CARD_MAX_CHARS]}"
+
+
+def parse_card_reply(reply: str) -> dict[str, Any]:
+    """Validate a reply to `card_prompt`; {study_design, design_summary}."""
+    obj = parse_json(reply)
+    if not isinstance(obj, dict):
+        raise ValueError("reply is not an object")
+    design = _text(obj.get("study_design"))
+    return {"study_design": design if design in CARD_SCHEMA["properties"]["study_design"]["anyOf"][0]["enum"]
+            else None,
+            "design_summary": _text(obj.get("design_summary")) or ""}
+
+
+# --- details: mechanism, evidence and the rest of CAMO's edge slots -----------
+#
+# Runs on the sentences that have this_study claims, after extract. The model sees each
+# sentence with its claims (numbered as in the extract result) and the study card, and fills
+# per claim what extract leaves out. Plain code (camo.detail_slots) turns the answers into CAMO.
+
+DETAILS_SYSTEM = """\
+You add detail to causal claims already extracted from sentences in ecology and \
+environmental-science papers, for a causal knowledge graph.
+
+Each numbered sentence comes with the claims already found in it, numbered within the sentence, \
+and the study design of the paper. The section and the sentence before are there only to help you \
+read the sentence. For every listed claim, fill:
+- mediator: the mechanism or intermediate step the sentence says the effect runs through, as a \
+short noun phrase ("light availability", "soil moisture", "seed predation"). Only if the sentence \
+names one; otherwise null. Never guess a mechanism the sentence does not state.
+- mediator_change: what happens to the mediator: increased, decreased, present, absent, \
+introduced, removed, unchanged, occurred, or null
+- pathway: one short sentence describing how the cause acts through the mediator, in the \
+sentence's terms, or null when there is no mediator
+- evidence_type: the kind of study behind this claim. For a result of this study, use the study \
+design given below. Use expert_judgment for a recommendation or an opinion, theoretical for \
+speculation the study did not test, practitioner_experience or indigenous_knowledge only when the \
+sentence says so. One of: randomized_experiment, natural_experiment, quasi_experiment, \
+observational_longitudinal, observational_cross_sectional, mechanistic_study, \
+structural_equation_model, meta_analysis, systematic_review, modeling_simulation, expert_judgment, \
+case_study, theoretical, indigenous_knowledge, practitioner_experience, or null
+- comparator_type: what the effect is measured against: untreated_control, reference_undisturbed, \
+pre_treatment_baseline, alternative_treatment, passive_management_arm, spatial_or_temporal_control, \
+alternative_dose_level (a lower or higher level of the same cause), or null if there is none
+- dose_level: the level of the cause this claim is about, only if the sentence states it: absent, \
+low, intermediate, high, very_high, higher_than_comparator, lower_than_comparator, or null
+- significance: significant, not_significant, marginal, only if the sentence reports a statistical \
+test; otherwise null
+- analysis_method: anova, manova, mixed_model, regression, ordination, multivariate_other, \
+nonparametric, bayesian, descriptive_only, only if the sentence names the test; otherwise null
+- scope: assertional (about what this study observed), contingent (holds only under the conditions \
+stated), prototypical (a general tendency), universal (stated as always true), or unclear
+- accounts: one or more ideas of causation the claim relies on: interventionist (a treatment or \
+manipulation changed the outcome), counterfactual (compared with what happens without the cause), \
+mechanistic (a mechanism or pathway is named), probabilistic (a statistical association), \
+regularity (a repeated co-occurrence), agency (a recommended action), transmission (something is \
+passed along, such as energy or a pathogen), inus_component (one necessary part of a sufficient \
+set of causes)
+
+Example:
+Study design: randomized_experiment. Burned and unburned plots were compared in a tallgrass prairie.
+[1] Section: Results
+Before: (start of section)
+Sentence: Burned plots had more forb species than unburned plots (ANOVA, P < 0.01), probably \
+because fire opened the canopy and let more light reach the ground.
+Claims:
+  1. prescribed burning (occurred) --causes--> forbs richness (increased); hedge: probably; \
+compared to: unburned plots
+[2] Section: Discussion
+Before: Burning also reduced litter depth.
+Sentence: Managers should therefore burn every two to three years to keep forbs diverse.
+Claims:
+  1. burning (occurred) --enables--> forbs diversity (present)
+{"results": [{"n": 1, "details": [{"claim": 1, "mediator": "light at ground level", \
+"mediator_change": "increased", "pathway": "Fire opens the canopy, so more light reaches the \
+ground and more forb species establish.", "evidence_type": "randomized_experiment", \
+"comparator_type": "untreated_control", "dose_level": null, "significance": "significant", \
+"analysis_method": "anova", "scope": "assertional", \
+"accounts": ["interventionist", "counterfactual", "mechanistic"]}]},
+ {"n": 2, "details": [{"claim": 1, "mediator": null, "mediator_change": null, "pathway": null, \
+"evidence_type": "expert_judgment", "comparator_type": null, "dose_level": null, \
+"significance": null, "analysis_method": null, "scope": "prototypical", "accounts": ["agency"]}]}]}
+
+Reply with JSON only. Include every sentence number exactly once, and every listed claim."""
+
+_DETAIL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "claim": {"type": "integer"},
+        "mediator": _nullable({"type": "string"}),
+        "mediator_change": _nullable({"type": "string", "enum": list(EXTRACT_CHANGES)}),
+        "pathway": _nullable({"type": "string"}),
+        "evidence_type": _nullable({"type": "string", "enum": list(_camo.EVIDENCE_TYPES)}),
+        "comparator_type": _nullable({"type": "string", "enum": [
+            t for t in _camo.COMPARATOR_TYPES if t not in ("not_reported", "not_applicable")]}),
+        "dose_level": _nullable({"type": "string", "enum": [
+            d for d in _camo.DOSE_LEVELS if d != "not_specified"]}),
+        "significance": _nullable({"type": "string", "enum": ["significant", "not_significant", "marginal"]}),
+        "analysis_method": _nullable({"type": "string", "enum": [
+            m for m in _camo.ANALYSIS_METHODS if m != "not_reported"]}),
+        "scope": {"type": "string", "enum": list(_camo.SCOPES)},
+        "accounts": {"type": "array", "items": {"type": "string", "enum": list(_camo.PHILOSOPHICAL_ACCOUNTS)},
+                     "minItems": 1},
+    },
+    "required": ["claim", "mediator", "mediator_change", "pathway", "evidence_type", "comparator_type",
+                 "dose_level", "significance", "analysis_method", "scope", "accounts"],
+    "additionalProperties": False,
+}
+
+DETAILS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"results": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"n": {"type": "integer"}, "details": {"type": "array", "items": _DETAIL_SCHEMA}},
+        "required": ["n", "details"],
+        "additionalProperties": False,
+    }}},
+    "required": ["results"],
+    "additionalProperties": False,
+}
+
+DETAIL_FIELDS = tuple(k for k in _DETAIL_SCHEMA["properties"] if k != "claim")
+
+
+def _var_text(var: dict[str, Any]) -> str:
+    name = " ".join(x for x in (var.get("entity"), var.get("attribute")) if x)
+    return f"{name} ({var.get('change') or 'change not stated'})"
+
+
+def claim_line(k: int, claim: dict[str, Any]) -> str:
+    """'2. cause (change) --predicate--> effect (change); hedge: ...' for the details prompt."""
+    parts = [f"{k}. {_var_text(claim['cause'])} --{claim.get('predicate') or 'causes'}--> "
+             f"{_var_text(claim['effect'])}"]
+    if claim.get("negated"):
+        parts.append("null result")
+    for field_, label in (("hedge", "hedge"), ("amount", "amount"), ("condition", "condition"),
+                          ("compared_to", "compared to")):
+        if claim.get(field_):
+            parts.append(f"{label}: {claim[field_]}")
+    return "; ".join(parts)
+
+
+def details_prompt(card: dict[str, Any] | None,
+                   items: list[tuple[str, str | None, str, list[tuple[int, dict[str, Any]]]]]) -> str:
+    """items: (section title, previous sentence or None, sentence, [(claim number, claim)])."""
+    card = card or {}
+    design = card.get("study_design") or "not stated"
+    head = f"Study design: {design}. {card.get('design_summary') or ''}".strip()
+    blocks = []
+    for i, (section, before, text, claims) in enumerate(items, 1):
+        listing = "\n".join("  " + claim_line(k, c) for k, c in claims)
+        blocks.append(f"[{i}] Section: {section or 'unknown'}\n"
+                      f"Before: {before or '(start of section)'}\n"
+                      f"Sentence: {text}\nClaims:\n{listing}")
+    return head + "\n\nFill the details of the listed claims only.\n\n" + "\n\n".join(blocks)
+
+
+def parse_detail(item: Any) -> dict[str, Any] | None:
+    """One claim's details from a reply, normalised; None without a claim number."""
+    if not isinstance(item, dict):
+        return None
+    try:
+        k = int(item.get("claim"))
+    except (TypeError, ValueError):
+        return None
+    out: dict[str, Any] = {"claim": k}
+    for key in ("mediator", "pathway"):
+        out[key] = _text(item.get(key))
+    out["mediator_change"] = _choice(item.get("mediator_change"), EXTRACT_CHANGES) if out["mediator"] else None
+    if not out["mediator"]:
+        out["pathway"] = None
+    for key, allowed in (("evidence_type", _camo.EVIDENCE_TYPES), ("comparator_type", _camo.COMPARATOR_TYPES),
+                         ("dose_level", _camo.DOSE_LEVELS), ("significance", _camo.SIGNIFICANCE),
+                         ("analysis_method", _camo.ANALYSIS_METHODS), ("scope", _camo.SCOPES)):
+        out[key] = _choice(item.get(key), allowed)
+    accounts = item.get("accounts")
+    accounts = [accounts] if isinstance(accounts, str) else accounts if isinstance(accounts, list) else []
+    out["accounts"] = list(dict.fromkeys(a for a in (_choice(x, _camo.PHILOSOPHICAL_ACCOUNTS) for x in accounts)
+                                         if a))
+    return out
+
+
+def parse_details_reply(reply: str, n: int) -> list[dict[str, Any]]:
+    """Validate a reply to `details_prompt`; one {details: [{claim, ...}]} per sentence.
+
+    Claim numbers are checked against the sentence's claims by the caller."""
+    obj = parse_json(reply)
+    items = obj.get("results") if isinstance(obj, dict) else obj
+    if not isinstance(items, list):
+        raise ValueError("reply has no results list")
+    by_n: dict[int, dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("details"), list):
+            continue
+        try:
+            k = int(item.get("n"))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= k <= n:
+            details = [d for d in (parse_detail(x) for x in item["details"]) if d is not None]
+            by_n[k] = {"details": list({d["claim"]: d for d in details}.values())}
     missing = [k for k in range(1, n + 1) if k not in by_n]
     if missing:
         raise ValueError(f"reply is missing sentences {missing}")

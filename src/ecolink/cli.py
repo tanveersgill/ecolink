@@ -13,10 +13,10 @@ import yaml
 
 from ecolink import __version__, annotations, corpus, intermediate, llm, render, score, taxa
 from ecolink.doctable import DocTable
-from ecolink.pipeline import default_pipeline, extraction_pipeline, stderr_progress
+from ecolink.pipeline import default_pipeline, extraction_pipeline, sentence_claims, stderr_progress
 
 FORMATS = ("yaml", "svg", "png", "html")
-LLM_STAGES = ("causal", "filter", "extract")
+LLM_STAGES = ("causal", "filter", "extract", "card", "details")
 
 
 def paper_dir(out: str | Path, slug: str) -> Path:
@@ -108,9 +108,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     out_dir = paper_dir(args.out, paper.slug)
     claims_path = out_dir / f"{paper.slug}.claims.json"
-    prior = {}
+    prior, prior_info = {}, {}
     if reuse and claims_path.is_file():
-        prior = {x["id"]: x for x in json.loads(claims_path.read_text(encoding="utf-8")).get("sentences", [])}
+        old = json.loads(claims_path.read_text(encoding="utf-8"))
+        prior = {x["id"]: x for x in old.get("sentences", [])}
+        prior_info = old.get("pipeline") or {}
 
     table_path = Path(args.doc_table) if args.doc_table else Path(args.out) / "docids.json"
     table = DocTable.load(table_path)
@@ -119,6 +121,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                                workers=args.workers, progress=stderr_progress(paper.slug),
                                prior=prior, reuse=reuse, filter=args.filter,
                                extract_batch_size=args.extract_batch_size,
+                               details=not args.no_details, details_batch_size=args.details_batch_size,
+                               prior_info=prior_info,
                                lookup=None if args.offline else taxa.OLSLookup(Path(args.out) / "ncbitaxon_cache.json"))
     try:
         ctx = pipe.run(paper)
@@ -160,6 +164,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  extract: {len(claims)} claims from {len(results)} sentences "
               f"({empty} with none, {failed} failed){_reused(ctx, 'extract')}; by source: "
               + ", ".join(f"{k} {by_source.get(k, 0)}" for k in llm.SOURCES))
+    card = ctx.info.get("card")
+    if card is not None:
+        design = (card.get("card") or {}).get("study_design")
+        print(f"  card: study design {design or 'not found'}"
+              + (" (failed)" if card.get("card") is None else "") + _reused(ctx, "card"))
+    det = ctx.info.get("details")
+    if det is not None:
+        with_mediator = sum(1 for c in sentence_claims(ctx.sentences) if (c.get("details") or {}).get("mediator"))
+        failed = sum(1 for s in ctx.sentences if (s.annotations.get("details") or {}).get("error"))
+        print(f"  details: {det['claims_with_details']} of {det['claims']} this_study claims "
+              f"({with_mediator} with a mechanism), {failed} sentences failed{_reused(ctx, 'details')}")
     onto = ctx.info.get("ontology")
     if onto is not None:
         sp = onto["species"]
@@ -213,10 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sentences per LLM request (default: 12)")
     r.add_argument("--offline", action="store_true",
                    help="don't look species up in NCBITaxon (OLS4); cached answers are not used either")
+    r.add_argument("--details-batch-size", type=positive_int, default=4,
+                   help="sentences per details request (default 4)")
+    r.add_argument("--no-details", action="store_true",
+                   help="skip the study card and details stage (no mechanism or evidence in CAMO)")
     r.add_argument("--extract-batch-size", type=positive_int, default=6,
                    help="sentences per request in the extract stage (default: 6; replies are long)")
     r.add_argument("--workers", type=positive_int, default=4, help="concurrent LLM requests (default: 4)")
-    r.add_argument("--provider", default=None, choices=("brine", "regolo"),
+    r.add_argument("--provider", default=None, choices=("brine", "regolo", "openrouter"),
                    help="LLM endpoint (default: $ECOLINK_PROVIDER or brine); regolo needs REGOLO_API_KEY")
     r.add_argument("--model", default=None,
                    help=f"model name (default: $BRINE_MODEL or {llm.DEFAULT_MODEL} on brine, "
