@@ -31,6 +31,13 @@ deterministic steps first, an LLM only where language understanding is needed:
              predicate, negated, causal language, hedge, amount, levels, condition,
              compared_to, source = this_study / cited_work / background).
              Replies are constrained to a JSON schema and validated (llm.py).
+  card       LLM, once per paper: the study design (a CAMO evidence type) from the abstract
+             and methods, shown to the details stage and used as the default evidence type.
+  details    LLM stage 4 on sentences with this_study claims: per claim the mechanism
+             (mediator, its change, pathway), evidence type, comparator type, dose level,
+             significance, analysis method, scope and philosophical accounts (llm.py,
+             DETAILS_SYSTEM); camo.detail_slots writes them to CAMO. `--no-details` skips
+             card and details.
   ontology   no LLM: species found in the paper get NCBITaxon IDs via the OLS4 service
              (taxa.py); abbreviated names ("S. canadensis") are expanded.
   build      no LLM: this_study claims become CAMO nodes and edges (camo.py). Claims
@@ -51,6 +58,9 @@ Code map:
 LLM access: llm.BrineClient, an OpenAI-compatible client. Providers:
   brine   (default) SHARCNET's Brine: BRINE_URL or BRINE_URI, BRINE_API_KEY, BRINE_MODEL
   regolo  `--provider regolo` or ECOLINK_PROVIDER=regolo: REGOLO_API_KEY, REGOLO_MODEL
+  openrouter `--provider openrouter`: OPENROUTER_API_KEY, OPENROUTER_MODEL (default
+          qwen/qwen3.8-27b, the same model; reasoning off, routed only to hosts that honour
+          the JSON schema)
 Default model on both: Qwen 3.8 27B (thinking off). Keys go in .env (never commit it).
 LLM stages can reuse stored results (`--reuse causal` re-runs only extract onward), so
 a prompt change re-runs only the stage it affects. Each stage records the model and
@@ -174,3 +184,16 @@ and add the dir as a design in tools/make_results.py. Never present silver score
 accuracy, and never present machine annotations as human. Branch scratch/end-to-end
 holds unmerged exploration (a details stage for CAMO edge slots, corpus batch/merge,
 silver generation); treat it as reference only.
+
+8. Details stage (added 2026-12-11)
+-----------------------------------
+The card and details stages fill the CAMO slots that were placeholders: mechanism
+(mediation + a mediator node), evidence (evidential_basis, direction.evidence_for_direction),
+comparator, dose_level, strength, scope, context_dependence and philosophical_accounts.
+Measured on Murphy with levels-qwen's claims reused (results/details-qwen.md; ecoweaver
+scorer, same-sentence, word overlap only): claim F1 0.73 -> 0.73, partial-credit F1
+0.39 -> 0.51; retention of confidence 0.59 -> 0.72, mechanism 0.00 -> 0.29, context
+0.00 -> 0.49, evidence 0.06 -> 0.46. The card and details calls went through OpenRouter
+(~25 s per paper). Silver rows are in the same file but rest on few pairs in word mode;
+rescore them with embeddings (tools/make_results.py) before reading them.
+This is separate from the details stage on scratch/end-to-end; compare before merging.

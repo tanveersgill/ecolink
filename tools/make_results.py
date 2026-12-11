@@ -89,6 +89,12 @@ DESIGNS: dict[str, tuple[str, dict[str, Path]]] = {
         "run-to-run variation). Requests/replies: scratch/claude_extract_levels/.",
         {p: SCRATCH / "eco_claude_levels" for p in ("YKQQZV93", "2F76GVEE", "4CB9X9XE", "3KPITIV3", "6HKWT4QG",
                                                      "ITXNQ843")}),
+    "details-qwen": (
+        "levels-qwen (stage 1 and extract reused) + the study card and details stage, run on\n"
+        "Qwen3.8-27B through OpenRouter (--provider openrouter). Details fill mechanism, evidence type,\n"
+        "comparator type, dose level, statistics, scope and accounts. Same claims as levels-qwen, so only\n"
+        "partial credit should move. Compare with levels-qwen.",
+        {p: SCRATCH / "eco_details" for p in ("YKQQZV93", "2F76GVEE", "4CB9X9XE", "3KPITIV3")}),
 }
 
 PAPERS = {

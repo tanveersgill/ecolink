@@ -18,6 +18,11 @@ with the paper's bibliographic metadata.
                  rejected): every claim as cause -> effect, with entity type,
                  measured attribute, change, predicate, negation, hedging and
                  source (this_study / cited_work / background)
+    card         LLM, one call per paper: the study design (evidence type) from the
+                 abstract and methods
+    details      LLM pass 4, on the sentences with this_study claims: per claim the
+                 mechanism (mediator, pathway), evidence type, comparator type, dose
+                 level, statistics, scope and philosophical accounts
     ontology     no LLM: the paper's species with NCBITaxon IDs (see `taxa`);
                  each extracted entity gets a display name with abbreviated
                  species written out, and a CURIE when it is exactly a species
@@ -28,9 +33,8 @@ LLM stages can reuse results stored in an earlier claims file (`Context.prior`)
 for the stages named in `Context.reuse`, so a prompt change in one stage only
 re-runs that stage.
 
-Still to come: a details stage (comparator, statistics, dose, mechanism,
-evidence, philosophical accounts) and ontology IDs for non-taxon entities; until
-then CAMO gets placeholders for the required fields. `default_pipeline()` (used by `ecolink graph`) has no
+Still to come: ontology IDs for non-taxon entities (entity_term holds the entity
+text until then). `default_pipeline()` (used by `ecolink graph`) has no
 stages, so it yields an empty graph.
 """
 
@@ -62,6 +66,7 @@ class Context:
     info: dict[str, Any] = field(default_factory=dict)  # stage settings/stats for the intermediate file
     prior: dict[str, dict[str, Any]] = field(default_factory=dict)  # sentence id -> earlier claims-file entry
     reuse: frozenset[str] = frozenset()  # LLM stages whose results may be taken from `prior`
+    prior_info: dict[str, Any] = field(default_factory=dict)  # earlier claims file's "pipeline" (paper-level stages)
 
 
 class Stage(Protocol):
@@ -76,10 +81,11 @@ class Pipeline:
     table: DocTable | None = None
     prior: dict[str, dict[str, Any]] = field(default_factory=dict)
     reuse: frozenset[str] = frozenset()
+    prior_info: dict[str, Any] = field(default_factory=dict)
 
     def run(self, paper: Paper) -> Context:
         ctx = Context(paper=paper, graph=camo.empty_graph(paper), table=self.table,
-                      prior=self.prior, reuse=self.reuse)
+                      prior=self.prior, reuse=self.reuse, prior_info=self.prior_info)
         for stage in self.stages:
             stage.run(ctx)
             ctx.log.append(stage.name)
@@ -314,6 +320,115 @@ class ExtractClaims(LLMStage):
                 claim["id"] = f"{s.id}-c{k}"
 
 
+def card_text(sentences: list[Sentence]) -> str:
+    """Abstract and methods, for the study card: abstract and methods sections, plus untyped
+    sections ("Variables measured", "Analyses") between the first methods section and the
+    first results or discussion section."""
+    keep, in_methods = [], False
+    for s in sentences:
+        kind = s.section_kind
+        if kind == "methods":
+            in_methods = True
+        elif kind in ("results", "discussion", "conclusion"):
+            in_methods = False
+        if kind in ("abstract", "methods") or (kind is None and in_methods):
+            keep.append(s.text)
+    return " ".join(keep)
+
+
+@dataclass
+class StudyCard:
+    """LLM, once per paper: the study design (a CAMO evidence type) and a one-line summary.
+
+    ``ctx.info["card"] = {model, card: {study_design, design_summary}, reused}``; a failed call
+    gives ``card: null`` with the error, and the details stage then runs without a design.
+    The details stage shows the card to the model, and the builder uses its design as the
+    evidence type of claims whose details give none.
+    """
+
+    client: llm.ChatClient
+    name: str = "card"
+
+    def run(self, ctx: Context) -> None:
+        old = (ctx.prior_info.get(self.name) or {}).get("card")
+        if self.name in ctx.reuse and isinstance(old, dict):
+            ctx.info[self.name] = {**ctx.prior_info[self.name], "reused": 1}
+            return
+        prompt = llm.card_prompt(ctx.paper.title, card_text(ctx.sentences))
+        card, error = None, None
+        for _ in range(2):
+            try:
+                card = llm.parse_card_reply(self.client.complete(llm.CARD_SYSTEM, prompt, schema=llm.CARD_SCHEMA))
+                break
+            except (ValueError, llm.LLMUnavailable) as exc:
+                error = str(exc)
+        ctx.info[self.name] = {"model": self.client.model, "card": card, "reused": 0}
+        if card is None:
+            ctx.info[self.name]["error"] = error
+
+
+def study_claims(sentence: Sentence) -> list[tuple[int, dict[str, Any]]]:
+    """(claim number within the sentence, claim) for the sentence's this_study claims."""
+    claims = (sentence.annotations.get("extract") or {}).get("claims") or []
+    return [(k, c) for k, c in enumerate(claims, 1) if c.get("source") == "this_study"]
+
+
+def _claim_keys(sentence: Sentence) -> list[str]:
+    return [f"{k}|{c['cause']['entity']}|{c['predicate']}|{c['effect']['entity']}|{c.get('amount')}"
+            for k, c in study_claims(sentence)]
+
+
+@dataclass
+class Details(LLMStage):
+    """LLM pass 4 on the sentences with this_study claims: mechanism, evidence and the rest.
+
+    Each such sentence gets ``details: {details: [{claim, mediator, mediator_change, pathway,
+    evidence_type, comparator_type, dose_level, significance, analysis_method, scope,
+    accounts}], claims: [...]}``, where ``claim`` is the claim's number in the sentence's
+    extract result and ``claims`` records which claims were asked about, so a reused result is
+    only taken while extract's claims are unchanged. Only this_study claims are asked about:
+    the others never reach the graph. Failed batches get ``details: null`` with the error.
+    """
+
+    name: str = "details"
+    system: str = llm.DETAILS_SYSTEM
+    schema: dict[str, Any] | None = field(default_factory=lambda: llm.DETAILS_SCHEMA)
+
+    def select(self, ctx: Context) -> list[Sentence]:
+        return [s for s in ctx.sentences if study_claims(s)]
+
+    def prompt(self, ctx: Context, batch: list[Sentence]) -> str:
+        card = (ctx.info.get("card") or {}).get("card")
+        items = [(*item, study_claims(s)) for item, s in zip(context_items(ctx, batch), batch)]
+        return llm.details_prompt(card, items)
+
+    def parse(self, reply: str, n: int) -> list[dict[str, Any]]:
+        return llm.parse_details_reply(reply, n)
+
+    def failed_result(self, error: str | None) -> dict[str, Any]:
+        return {"details": None, "error": error}
+
+    def succeeded(self, result: dict[str, Any] | None) -> bool:
+        return bool(result) and isinstance(result.get("details"), list)
+
+    def _reused(self, ctx: Context, sentence: Sentence) -> dict[str, Any] | None:
+        old = super()._reused(ctx, sentence)
+        return old if old is not None and old.get("claims") == _claim_keys(sentence) else None
+
+    def run(self, ctx: Context) -> None:
+        super().run(ctx)
+        asked = answered = 0
+        for s in self.select(ctx):
+            result = s.annotations.get(self.name) or {}
+            numbers = {k for k, _ in study_claims(s)}
+            if isinstance(result.get("details"), list):  # drop answers about claims that weren't asked
+                result["details"] = [d for d in result["details"] if d["claim"] in numbers]
+                answered += len(result["details"])
+            result["claims"] = _claim_keys(s)
+            asked += len(numbers)
+        ctx.info[self.name].update({"claims": asked, "claims_with_details": answered})
+
+
 @dataclass
 class Ontology:
     """No LLM: species legend with NCBITaxon IDs, and per extracted entity its name and term.
@@ -335,7 +450,8 @@ class Ontology:
         species = taxa.legend(text, self.lookup)
         entities: dict[str, dict[str, Any]] = {}
         for claim in sentence_claims(ctx.sentences):
-            for var in (claim["cause"], claim["effect"]):
+            mediator = (claim.get("details") or {}).get("mediator")
+            for var in (claim["cause"], claim["effect"], *([{"entity": mediator}] if mediator else [])):
                 raw = var["entity"]
                 if raw not in entities:
                     entities[raw] = {"name": taxa.expand(raw, species), "term": taxa.ground(raw, species)}
@@ -355,17 +471,23 @@ class BuildGraph:
     def run(self, ctx: Context) -> None:
         claims = sentence_claims(ctx.sentences)
         entities = (ctx.info.get("ontology") or {}).get("entities")
+        card = (ctx.info.get("card") or {}).get("card")
         stats = camo.build_graph(ctx.graph, claims, annotator=ctx.info.get("extract", {}).get("model"),
-                                 entities=entities)
+                                 entities=entities, card=card)
         ctx.info["build"] = stats
 
 
 def sentence_claims(sentences: list[Sentence]) -> list[dict[str, Any]]:
-    """All extracted claims, flat, each with its sentence ID and text."""
+    """All extracted claims, flat, each with its sentence ID and text, and its ``details``
+    (details stage, without the claim number) when it has them."""
     out = []
     for s in sentences:
-        for claim in (s.annotations.get("extract") or {}).get("claims") or []:
-            out.append({**claim, "sentence_id": s.id, "sentence": s.text})
+        details = {d["claim"]: d for d in (s.annotations.get("details") or {}).get("details") or []}
+        for k, claim in enumerate((s.annotations.get("extract") or {}).get("claims") or [], 1):
+            flat = {**claim, "sentence_id": s.id, "sentence": s.text}
+            if k in details:
+                flat["details"] = {f: v for f, v in details[k].items() if f != "claim"}
+            out.append(flat)
     return out
 
 
@@ -394,8 +516,12 @@ def extraction_pipeline(
     workers: int = 4, progress: Progress | None = None,
     prior: dict[str, dict[str, Any]] | None = None, reuse: frozenset[str] = frozenset(),
     filter: bool = False, extract_batch_size: int = 6, lookup: taxa.Lookup | None = None,
+    details: bool = True, details_batch_size: int = 4, prior_info: dict[str, Any] | None = None,
 ) -> Pipeline:
     """Preprocessing + LLM stages. Without a client the LLM stages are skipped.
+
+    ``details=False`` leaves out the study card and the details stage (CAMO then gets the
+    placeholder accounts and no mechanism or evidence), e.g. to measure what they add.
 
     TODO: the stage-2 filter is parked (its prompt was shaped on the one gold paper,
     so it risks overfitting). It only runs when ``filter=True`` (``ecolink run --filter``).
@@ -407,6 +533,9 @@ def extraction_pipeline(
         if filter:
             stages.append(FilterClaims(client, **kw))
         stages.append(ExtractClaims(client, **{**kw, "batch_size": extract_batch_size}))
+        if details:
+            stages.append(StudyCard(client))
+            stages.append(Details(client, **{**kw, "batch_size": details_batch_size}))
         stages.append(Ontology(lookup))
         stages.append(BuildGraph())
-    return Pipeline(stages=stages, table=table, prior=prior or {}, reuse=reuse)
+    return Pipeline(stages=stages, table=table, prior=prior or {}, reuse=reuse, prior_info=prior_info or {})
