@@ -19,3 +19,12 @@ YKQQZV93  (Murphy 2005, gold (human); reference annotations/gold/YKQQZV93.yaml)
   ecoweaver scorer, words only:
     standard (any sentence)  R 35/72 = 0.49  P 35/110 = 0.32  F1 0.39   partial-credit F1 0.25
     same-sentence            R 21/72 = 0.29  P 21/37 = 0.57  F1 0.39   partial-credit F1 0.29
+  birdOfPray scorer (document level, any sentence; gated levels):
+    raw (72 reference / 110 run edges):
+      loose     R 48/72 = 0.67  P 48/110 = 0.44  F1 0.53
+      standard  R 27/72 = 0.38  P 27/110 = 0.25  F1 0.30
+      strict    R 26/72 = 0.36  P 26/110 = 0.24  F1 0.29
+    collapse (64 reference / 108 run edges):
+      loose     R 46/64 = 0.72  P 46/108 = 0.43  F1 0.53
+      standard  R 27/64 = 0.42  P 27/108 = 0.25  F1 0.31
+      strict    R 26/64 = 0.41  P 26/108 = 0.24  F1 0.30

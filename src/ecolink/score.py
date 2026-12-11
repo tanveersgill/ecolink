@@ -271,7 +271,12 @@ def run_edges(sentence: dict[str, Any]) -> list[Edge]:
     """The sentence's this_study claims, one per CAMO edge: like `camo.build_graph`, an exact
     repeat (same cause, predicate, effect, negation and amount) counts once."""
     claims = (sentence.get("extract") or {}).get("claims") or []
-    details = (sentence.get("details") or {}).get("claims") or {}
+    stored = sentence.get("details") or {}
+    if isinstance(stored.get("details"), list):  # details stage on master: answers keyed by claim number
+        by_number = {d.get("claim"): d for d in stored["details"] if isinstance(d, dict)}
+        details = {c.get("id") or "": by_number.get(k) for k, c in enumerate(claims, 1)}
+    else:  # older shape (scratch branch): {claims: {claim id: details}}
+        details = stored.get("claims") if isinstance(stored.get("claims"), dict) else {}
     out, seen = [], set()
     for c in claims:
         if c.get("source") != "this_study":

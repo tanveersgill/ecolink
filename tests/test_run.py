@@ -11,7 +11,7 @@ import yaml
 from ecolink import annotations, camo, cli, corpus, llm, score, taxa
 from ecolink.citations import Citations, parse_reference, parse_references
 from ecolink.doctable import DocTable, keys_for
-from ecolink.pipeline import DetectCausal, extraction_pipeline
+from ecolink.pipeline import DetectCausal, ExtractClaims, extraction_pipeline
 from ecolink.render import render_html
 from ecolink.segment import Sentence, split_sentences
 from ecolink.textclean import clean, inline_normalise
@@ -100,7 +100,8 @@ class FakeClient:
             return self._extract(user)
         if system == llm.CARD_SYSTEM:
             self.card_prompts.append(user)
-            return json.dumps({"study_design": "quasi_experiment", "design_summary": "Blocked vs open ditches."})
+            return json.dumps({"study_design": "quasi_experiment", "design_summary": "Blocked vs open ditches.",
+                               "ecosystem": "boreal_temperate_and_montane_peat_bogs"})
         if system == llm.DETAILS_SYSTEM:
             return self._details(user)
         self.schema = schema
@@ -335,7 +336,7 @@ def test_preprocessing_assigns_sentence_ids(run_corpus):
     t = DocTable()
     t.register_corpus(corpus.load_index(run_corpus))
     ctx = extraction_pipeline(t).run(corpus.load("PEAT01", run_corpus))
-    assert ctx.log == ["register", "clean", "cite", "segment"]
+    assert ctx.log == ["register", "clean", "cite", "segment", "species"]
     ids = [s.id for s in ctx.sentences]
     d = ctx.doc_id
     assert ids == [f"{d}-2-1", f"{d}-2-2", f"{d}-2-3", f"{d}-2-4", f"{d}-3-1"]
@@ -502,7 +503,7 @@ def test_filter_prompt_gives_section_and_previous_sentence(run_corpus):
     assert "Section: 1. Introduction" in prompt
     assert "Before: (start of section)\nSentence: Ditch blocking raises" in prompt
     assert "Before: Rewetting is common" in prompt  # context is the previous sentence, even a "no" one
-    assert ctx.log[-6:] == ["filter", "extract", "card", "details", "ontology", "build"]
+    assert ctx.log[-6:] == ["filter", "extract", "card", "details", "ground", "build"]
 
 
 def test_filter_failure_keeps_the_sentence(run_corpus):
@@ -519,7 +520,7 @@ def test_filter_failure_keeps_the_sentence(run_corpus):
 def test_filter_is_off_by_default(run_corpus, tmp_path, monkeypatch, capsys):
     client = FakeClient()
     ctx = extraction_pipeline(DocTable(), client).run(corpus.load("PEAT01", run_corpus))
-    assert ctx.log[-6:] == ["causal", "extract", "card", "details", "ontology", "build"] and client.filter_calls == []
+    assert ctx.log[-6:] == ["causal", "extract", "card", "details", "ground", "build"] and client.filter_calls == []
     assert client.extract_calls == [3]  # all yes/maybe sentences, nothing filtered out
     assert not any("filter" in s.annotations for s in ctx.sentences)
     monkeypatch.setattr(llm.BrineClient, "from_env", classmethod(lambda cls, **kw: client))
@@ -698,6 +699,12 @@ def test_find_species_and_abbreviations():
     assert [x["abbrev"] for x in taxa.find_species("*Salix nigra* and *Sorbus nigra*; S. nigra grew.")] == [None, None]
     # a plain (not italic) binomial counts when its abbreviation is used too
     assert taxa.find_species("Picea mariana grew. Later P. mariana died.")[0]["name"] == "Picea mariana"
+    # italics closed mid-word by the PDF conversion: joined when the full epithet is written elsewhere
+    split = "beauty (*Claytonia vir*ginica L.), and"
+    assert taxa.find_species(split, split + " Refs: Claytonia virginica L.")[0]["name"] == "Claytonia virginica"
+    assert taxa.find_species(split)[0]["name"] == "Claytonia vir"  # no evidence: left as written
+    # a missing space after the italics is not part of the name
+    assert taxa.find_species("broom *Cytisus scoparius*in Australia")[0]["name"] == "Cytisus scoparius"
 
 
 def test_legend_expand_and_ground():
@@ -759,10 +766,37 @@ def test_build_graph_uses_ontology_names_and_terms():
 
 def test_pipeline_ontology_stage(run_corpus):
     ctx = extraction_pipeline(DocTable(), FakeClient(), lookup=lambda name: None).run(corpus.load("PEAT01", run_corpus))
-    assert ctx.log[-2:] == ["ontology", "build"]
+    assert ctx.log[-2:] == ["ground", "build"]
+    assert ctx.log.index("species") < ctx.log.index("causal")  # species are found before any LLM stage
     onto = ctx.info["ontology"]
     assert onto["species"] == [] and onto["grounded"] == 0
     assert onto["entities"]["water table"] == {"name": "water table", "term": None}
+
+
+def test_species_stage_runs_without_llm(run_corpus):
+    ctx = extraction_pipeline(DocTable()).run(corpus.load("PEAT01", run_corpus))
+    assert ctx.log[-1] == "species" and ctx.info["ontology"]["species"] == ctx.species
+    assert "entities" not in ctx.info["ontology"]  # grounding entities needs extracted claims
+
+
+def test_species_block_lists_the_papers_species():
+    species = [{"name": "Sphagnum fuscum", "abbrev": "S. fuscum", "curie": "NCBITaxon:1"},
+               {"name": "Picea mariana", "abbrev": None, "curie": None}]
+    block = llm.species_block(species)
+    assert block.startswith("Species named in this paper.")
+    assert "- Sphagnum fuscum (also written S. fuscum)\n- Picea mariana\n" in block
+    assert "NCBITaxon" not in block  # IDs are for the graph, not the model
+    assert llm.species_block([]) == ""
+
+
+def test_extract_prompt_has_no_species_list(run_corpus):
+    # the list cost Qwen ~8 Murphy gold edges (results/regolo-full-notes.md); details keeps it
+    ctx = extraction_pipeline(DocTable()).run(corpus.load("PEAT01", run_corpus))
+    ctx.species = [{"name": "Sphagnum fuscum", "abbrev": "S. fuscum", "curie": "NCBITaxon:1"}]
+    prompt = ExtractClaims(FakeClient()).prompt(ctx, ctx.sentences[:1])
+    assert prompt.startswith("Extract claims from the lines marked Sentence only")
+    assert "Species named" not in prompt
+    assert "Species named" not in llm.causal_prompt(["S. fuscum cover rose."])  # stage 1 unchanged
 
 
 def test_detect_causal_retries_then_gives_up(run_corpus):
@@ -1142,6 +1176,81 @@ def test_build_graph_writes_mechanism_and_evidence():
     assert e3["philosophical_accounts"] == ["counterfactual"] and "placeholder" in e3["annotation_notes"]
 
 
+def test_parse_details_keeps_optional_keys_only_when_valid():
+    reply = json.dumps({"results": [{"n": 1, "details": [
+        {"claim": 1, "mediator": None, "mediator_change": None, "pathway": None, "evidence_type": None,
+         "comparator_type": None, "dose_level": None, "significance": None, "analysis_method": None,
+         "scope": "assertional", "accounts": ["interventionist"], "dose_min": 5, "dose_max": "11",
+         "dose_unit": " ramets/m2 ", "p_value": 0.01, "effect_metric": "made_up", "seasons": ["spring", "monsoon"],
+         "necessity": "explicitly_denied", "determinism": "not_addressed", "interaction_type": "synergistic",
+         "duration": ""}]}]})
+    ((d,),) = [r["details"] for r in llm.parse_details_reply(reply, 1)]
+    assert d["dose_min"] == 5 and "dose_max" not in d and d["dose_unit"] == "ramets/m2" and d["p_value"] == 0.01
+    assert d["seasons"] == ["spring"] and d["necessity"] == "explicitly_denied"
+    for absent in ("effect_metric", "determinism", "interaction_type", "duration"):  # invalid / no moderator / empty
+        assert absent not in d
+
+
+def test_details_prompt_lists_species_and_optional_keys_are_not_required():
+    item = ("Results", None, "S. fuscum cover rose.", [(1, {"cause": WATER_TABLE, "effect": WATER_TABLE})])
+    sp = [{"name": "Sphagnum fuscum", "abbrev": "S. fuscum", "curie": None}]
+    assert llm.details_prompt(None, [item], sp).startswith("Species named in this paper.")
+    schema = llm.DETAILS_SCHEMA["properties"]["results"]["items"]["properties"]["details"]["items"]
+    assert not set(llm.OPTIONAL_DETAILS) & set(schema["required"])
+    assert set(llm.OPTIONAL_DETAILS) <= set(schema["properties"])
+
+
+def test_build_graph_writes_the_remaining_camo_slots():
+    graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
+    details = {"accounts": ["interventionist"], "scope": "contingent", "significance": "significant",
+               "dose_min": 5, "dose_max": 11, "dose_unit": "ramets/m2", "dose_text": "5 to 11 ramets/m2",
+               "p_value": 0.003, "effect_size": "40% lower", "effect_value": 40, "effect_metric": "percent_change",
+               "strength": "strong", "dose_response_shape": "threshold", "duration": "over three seasons",
+               "duration_months": 36, "time_since": "in year 2", "time_since_months": 24, "seasons": ["summer"],
+               "moderator": "soil moisture", "interaction_type": "quantitative", "geographic_scope": "lowland bogs",
+               "contributing_sole": "contributing_cause", "proximate_distal": "proximate",
+               "reversibility": "partially_reversible", "determinism": "indeterministic_process",
+               "necessity": "explicitly_asserted", "stability": "explicitly_denied"}
+    claim = {"predicate": "causes", "negated": False, "causal_language": "direct_causal", "source": "this_study",
+             "cause": DITCH_BLOCKING, "effect": WATER_TABLE, "sentence_id": "a", "sentence": "S1.",
+             "details": details}
+    camo.build_graph(graph, [claim], card={"study_design": "randomized_experiment",
+                                           "ecosystem": "boreal_temperate_and_montane_peat_bogs"})
+    (edge,) = graph["edges"]
+    moderator = next(n for n in graph["nodes"] if n["name"] == "soil moisture")
+    assert edge["dose"] == {"minimum_value": 5.0, "maximum_value": 11.0, "unit_text": "ramets/m2",
+                            "verbatim": "5 to 11 ramets/m2"}
+    assert edge["strength"] == {"status": "explicitly_asserted", "significance": "significant",
+                                "effect_metric": "percent_change", "qualitative_descriptor": "strong",
+                                "dose_response_shape": "threshold", "p_value": 0.003,
+                                "quantitative_value": "40% lower", "quantitative_numeric": 40.0, "dose_response": True}
+    assert edge["temporal_extent"] == {"duration_text": "over three seasons", "time_since_intervention_text": "in year 2",
+                                       "duration_months": 36.0, "time_since_intervention_months": 24.0,
+                                       "observation_seasons": ["summer"]}
+    assert edge["moderation"] == {"status": "explicitly_asserted", "moderator_node_ids": [moderator["id"]],
+                                  "interaction_type": "quantitative"}
+    assert edge["context_dependence"] == {"status": "explicitly_asserted", "geographic_scope": "lowland bogs"}
+    assert (edge["contributing_sole"], edge["proximate_distal"], edge["reversibility"], edge["determinism"],
+            edge["necessity"], edge["stability"]) == ("contributing_cause", "proximate", "partially_reversible",
+                                                      "indeterministic_process", "explicitly_asserted",
+                                                      "explicitly_denied")
+    assert edge["ecosystem_context"] == "boreal_temperate_and_montane_peat_bogs"
+    single = camo.detail_slots({"details": {"dose_min": 9}}, None, None, "causes", "direct_causal")
+    assert single["dose"] == {"numeric_value": 9.0}
+
+
+def test_run_edges_reads_details_keyed_by_claim_number():
+    claim = {"source": "this_study", "cause": DITCH_BLOCKING, "effect": WATER_TABLE, "predicate": "causes",
+             "negated": False, "id": "s-c2"}
+    other = {**claim, "source": "cited_work", "id": "s-c1"}
+    sentence = {"extract": {"claims": [other, claim]},
+                "details": {"details": [{"claim": 2, "significance": "significant"}], "claims": ["2|x|causes|y|None"]}}
+    (edge,) = score.run_edges(sentence)
+    assert edge.edge == {"claim": 2, "significance": "significant"}
+    old_shape = {"extract": {"claims": [claim]}, "details": {"claims": {"s-c2": {"significance": "marginal"}}}}
+    assert score.run_edges(old_shape)[0].edge == {"significance": "marginal"}
+
+
 def test_build_graph_skips_direction_for_associations_and_nulls():
     graph = {"source_document": {"document_id": "abc"}, "nodes": [], "edges": []}
     base = {"source": "this_study", "cause": DITCH_BLOCKING, "effect": WATER_TABLE, "hedge": None}
@@ -1160,7 +1269,8 @@ def test_card_reads_abstract_and_methods_only(run_corpus):
     assert "closed chambers" in prompt  # methods
     assert "Ditch blocking raises" not in prompt  # introduction
     assert ctx.info["card"]["card"] == {"study_design": "quasi_experiment",
-                                        "design_summary": "Blocked vs open ditches."}
+                                        "design_summary": "Blocked vs open ditches.",
+                                        "ecosystem": "boreal_temperate_and_montane_peat_bogs"}
 
 
 def test_details_stage_asks_about_this_study_claims_only(run_corpus):

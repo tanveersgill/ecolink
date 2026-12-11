@@ -33,3 +33,15 @@ Run the remaining silver papers
   V3H4MP29 have never been through the pipeline; needed for a fair
   comparison with ecoweaver (their silver average: recall 0.41, precision
   0.55, Qwen).
+
+Details stage: measure the full slot set
+  The details prompt now asks for every claim-level CAMO edge slot (optional keys
+  only when the sentence states them; llm.OPTIONAL_DETAILS) and the card for the
+  ecosystem. Not run on any paper yet. Reference to beat: details-qwen on Murphy
+  (ecoweaver same-sentence words-only partial-credit F1 0.51; results/details-qwen.md).
+  Run Claude (subagents, no key) or Qwen (Brine / OpenRouter key) with
+  --reuse causal,extract and compare slot coverage and partial credit. Watch
+  details reply length (cut-off risk, notes/OPEN_ISSUES.md 2) at batch size 4.
+  Still not filled, by design: certainty_grade (a GRADE judgement over a body of
+  evidence), fcm_weight (derived for rendering), source_spans, annotation_confidence,
+  annotation_timestamp (bookkeeping the code could add), node ontology IDs beyond species.

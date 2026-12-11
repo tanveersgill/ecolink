@@ -6,7 +6,7 @@ Two steps, same sentences and batches as a stored Qwen run (its stage-1 verdicts
             <work>/<slug>/system.txt, schema.json, batch_NN.txt (user message),
             batch_NN.ids (sentence IDs in the batch); replies go in batch_NN.reply.json
   replay  run the pipeline (stage 1 reused, extract answered from the reply files,
-          then ontology + graph) and write <out>/<slug>/<slug>.claims.json and .camo.yaml.
+          then ground + graph) and write <out>/<slug>/<slug>.claims.json and .camo.yaml.
           A missing or invalid reply fails its sentences (reported), as a Brine error would.
 
 Usage (ecolink root):

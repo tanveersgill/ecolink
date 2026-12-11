@@ -178,9 +178,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     onto = ctx.info.get("ontology")
     if onto is not None:
         sp = onto["species"]
-        print(f"  ontology: {len(sp)} species ({sum(1 for x in sp if x['curie'])} with NCBITaxon IDs"
-              + ("" if onto["lookup"] else ", lookup off") + f"); {onto['grounded']} of "
-              f"{len(onto['entities'])} entity names grounded")
+        print(f"  species: {len(sp)} ({sum(1 for x in sp if x['curie'])} with NCBITaxon IDs"
+              + ("" if onto["lookup"] else ", lookup off") + ")"
+              + (f"; {onto['grounded']} of {len(onto['entities'])} entity names grounded"
+                 if "entities" in onto else ""))
     print(f"  graph: {len(ctx.graph['nodes'])} nodes, {len(ctx.graph['edges'])} edges"
           + (" (this_study claims only)" if "build" in ctx.info else ""))
     for p in (claims_path, camo_path, table_path):

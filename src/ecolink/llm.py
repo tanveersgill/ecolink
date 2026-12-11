@@ -170,6 +170,11 @@ or procedures, definitions, single measurements, aims and questions.
 Also answer "no" when the cause or effect is the study itself rather than the ecosystem: \
 experimental design, sampling, statistical power or analysis choices ("the blocked design \
 reduced error variance", "pooling years would reduce statistical power").
+Also answer "no" for procedural statements: what the researchers did, how or why a method was \
+chosen, and what a procedure achieved or would have affected, even when they use causal verbs \
+("fencing the plots kept deer away from the equipment", "coring would have disturbed the roots, \
+so soil was sampled only once"). Results and interpretations about the ecosystem still count \
+wherever they appear, including in a Methods section.
 
 Answer "maybe" when careful human annotators could reasonably disagree. \
 Use "maybe" only for genuine ambiguity, not as a hedge for sentences you find hard to read.
@@ -497,9 +502,23 @@ EXTRACT_SCHEMA: dict[str, Any] = {
 }
 
 
+def species_block(species: list[dict[str, Any]] | None) -> str:
+    """The paper's species for the details prompt ("" when it names none), so every batch
+    sees the same names: one line per species, with its abbreviation when the paper uses one.
+    Not given to extract: there it cost Qwen ~8 Murphy gold edges (results/regolo-full-notes.md),
+    and the ground stage writes abbreviated species out in code anyway."""
+    if not species:
+        return ""
+    lines = [f"- {sp['name']}" + (f" (also written {sp['abbrev']})" if sp.get("abbrev") else "")
+             for sp in species]
+    return ("Species named in this paper. When an entity is one of these species, write its full "
+            "name as listed:\n" + "\n".join(lines) + "\n\n")
+
+
 def extract_prompt(items: list[tuple[str, str | None, str]]) -> str:
     """items: (section title, previous sentence or None, sentence)."""
-    return "Extract claims from the lines marked Sentence only; Before is context.\n\n" + _context_blocks(items)
+    return ("Extract claims from the lines marked Sentence only; Before is context.\n\n"
+            + _context_blocks(items))
 
 
 def _text(value: Any) -> str | None:
@@ -630,6 +649,9 @@ mechanistic_study (an experiment that tests a process directly, e.g. physiology)
 structural_equation_model, meta_analysis, systematic_review, modeling_simulation, \
 case_study (one site described without a comparison), or null if the text does not say.
 - design_summary: one sentence: what was manipulated or compared, where, and what was measured.
+- ecosystem: the ecosystem the study's own data come from, as one IUCN Global Ecosystem Typology \
+functional group from this list, or null if the text does not say or none fits:
+""" + ", ".join(_camo.ECOSYSTEMS) + """
 
 Use only what the text says. Reply with JSON only."""
 
@@ -641,8 +663,9 @@ CARD_SCHEMA: dict[str, Any] = {
             "observational_cross_sectional", "mechanistic_study", "structural_equation_model", "meta_analysis",
             "systematic_review", "modeling_simulation", "case_study"]}),
         "design_summary": {"type": "string"},
+        "ecosystem": _nullable({"type": "string", "enum": list(_camo.ECOSYSTEMS)}),
     },
-    "required": ["study_design", "design_summary"],
+    "required": ["study_design", "design_summary", "ecosystem"],
     "additionalProperties": False,
 }
 
@@ -654,14 +677,15 @@ def card_prompt(title: str, text: str) -> str:
 
 
 def parse_card_reply(reply: str) -> dict[str, Any]:
-    """Validate a reply to `card_prompt`; {study_design, design_summary}."""
+    """Validate a reply to `card_prompt`; {study_design, design_summary, ecosystem}."""
     obj = parse_json(reply)
     if not isinstance(obj, dict):
         raise ValueError("reply is not an object")
     design = _text(obj.get("study_design"))
     return {"study_design": design if design in CARD_SCHEMA["properties"]["study_design"]["anyOf"][0]["enum"]
             else None,
-            "design_summary": _text(obj.get("design_summary")) or ""}
+            "design_summary": _text(obj.get("design_summary")) or "",
+            "ecosystem": _choice(obj.get("ecosystem"), _camo.ECOSYSTEMS)}
 
 
 # --- details: mechanism, evidence and the rest of CAMO's edge slots -----------
@@ -676,7 +700,7 @@ environmental-science papers, for a causal knowledge graph.
 
 Each numbered sentence comes with the claims already found in it, numbered within the sentence, \
 and the study design of the paper. The section and the sentence before are there only to help you \
-read the sentence. For every listed claim, fill:
+read the sentence. For every listed claim, always fill:
 - mediator: the mechanism or intermediate step the sentence says the effect runs through, as a \
 short noun phrase ("light availability", "soil moisture", "seed predation"). Only if the sentence \
 names one; otherwise null. Never guess a mechanism the sentence does not state.
@@ -709,15 +733,65 @@ regularity (a repeated co-occurrence), agency (a recommended action), transmissi
 passed along, such as energy or a pathogen), inus_component (one necessary part of a sufficient \
 set of causes)
 
+Add these keys only when the sentence (or its Before line) states the information; leave the key \
+out otherwise. Do not compute, convert from other sentences, or guess.
+Amount of the cause:
+- dose_min, dose_max: the cause's amount as numbers (the same number twice for a single value), \
+dose_unit: its unit as written ("ramets per m2", "kg N/ha/yr"), dose_text: the amount as written
+Size of the effect:
+- p_value: the P value reported for this claim's contrast (a number; for "P < 0.05" give 0.05)
+- effect_size: the effect's size as written ("40% lower", "r = 0.62", "twice as many"), \
+effect_value: its number, effect_metric: raw_mean_difference, standardized_mean_difference, \
+log_response_ratio, percent_change, risk_ratio, odds_ratio, correlation_coefficient, \
+regression_coefficient, variance_explained, or other
+- strength: strong, moderate, weak or negligible, only when the sentence describes the effect's \
+size in words ("strongly", "slightly", "a weak relationship")
+- dose_response_shape: when the sentence describes how the effect changes across several levels of \
+the cause: monotonic (keeps rising or falling with the level), threshold (no effect below a level, \
+then an effect), saturating (rises, then levels off), unimodal (peaks at an intermediate level), \
+none (the levels did not differ)
+Time:
+- duration: how long the effect lasted or was followed, as written ("over three growing seasons"), \
+duration_months: the same in months
+- time_since: when the effect was measured after the cause began, as written ("in year 2", "six \
+weeks after burning"), time_since_months: the same in months
+- lag_months: the delay before the effect appeared, in months
+- observation_grain: how often the effect was measured ("daily", "monthly", "annual")
+- seasons: when the effect was seen, if it is limited to certain seasons: early_spring, \
+mid_spring, late_spring, spring, early_summer, summer, autumn, winter, growing_season, \
+dormant_season
+Context:
+- moderator: a third variable the sentence says changes the strength or direction of the effect \
+("only on wet soils" -> "soil moisture"), as a short noun phrase; interaction_type: synergistic, \
+antagonistic, qualitative (the direction changes), or quantitative (only the size changes)
+- geographic_scope: the place or spatial extent the claim is limited to, as written
+- temporal_scope: the period the claim is limited to, as written ("during drought years")
+How the sentence frames the cause:
+- contributing_sole: sole_cause (the only cause) or contributing_cause (one of several factors)
+- proximate_distal: proximate (the immediate trigger), distal (an upstream or root cause), or \
+both_specified
+- reversibility: reversible (removing the cause reverses the effect), irreversible, \
+partially_reversible, or hysteresis (recovery takes a different path)
+- determinism: deterministic_process (the cause always produces the effect), \
+indeterministic_process (the cause changes the chance of the effect), epistemic_probability_only \
+(probability words only express the authors' uncertainty), or ambiguous
+- necessity (the cause is needed for the effect), sufficiency (the cause alone is enough), \
+temporal_ordering (the cause is said to come before the effect), specificity (the relationship \
+holds only for particular causes or effects), stability (it holds across contexts or \
+conditions), proportionality (the cause is described at the right level of detail for the \
+effect): each explicitly_asserted, implicitly_assumed (clearly implied by the sentence's wording, \
+not by background knowledge) or explicitly_denied
+
 Example:
 Study design: randomized_experiment. Burned and unburned plots were compared in a tallgrass prairie.
 [1] Section: Results
 Before: (start of section)
-Sentence: Burned plots had more forb species than unburned plots (ANOVA, P < 0.01), probably \
-because fire opened the canopy and let more light reach the ground.
+Sentence: Plots burned twice a year had 40% more forb species than unburned plots after three \
+years (ANOVA, P = 0.003), probably because fire opened the canopy and let more light reach the \
+ground.
 Claims:
   1. prescribed burning (occurred) --causes--> forbs richness (increased); hedge: probably; \
-compared to: unburned plots
+amount: twice a year; compared to: unburned plots
 [2] Section: Discussion
 Before: Burning also reduced litter depth.
 Sentence: Managers should therefore burn every two to three years to keep forbs diverse.
@@ -728,7 +802,10 @@ Claims:
 ground and more forb species establish.", "evidence_type": "randomized_experiment", \
 "comparator_type": "untreated_control", "dose_level": null, "significance": "significant", \
 "analysis_method": "anova", "scope": "assertional", \
-"accounts": ["interventionist", "counterfactual", "mechanistic"]}]},
+"accounts": ["interventionist", "counterfactual", "mechanistic"], "dose_min": 2, "dose_max": 2, \
+"dose_unit": "burns per year", "dose_text": "twice a year", "p_value": 0.003, \
+"effect_size": "40% more forb species", "effect_value": 40, "effect_metric": "percent_change", \
+"time_since": "after three years", "time_since_months": 36}]},
  {"n": 2, "details": [{"claim": 1, "mediator": null, "mediator_change": null, "pathway": null, \
 "evidence_type": "expert_judgment", "comparator_type": null, "dose_level": null, \
 "significance": null, "analysis_method": null, "scope": "prototypical", "accounts": ["agency"]}]}]}
@@ -758,6 +835,36 @@ _DETAIL_SCHEMA: dict[str, Any] = {
                  "dose_level", "significance", "analysis_method", "scope", "accounts"],
     "additionalProperties": False,
 }
+
+
+def _enum_of(values: tuple[str, ...], drop: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {"type": "string", "enum": [v for v in values if v not in drop]}
+
+
+# Optional keys: given only when the sentence states them (most claims have none), so they stay
+# out of `required` to keep replies short. vLLM (Brine) accepts optional keys in strict mode.
+OPTIONAL_DETAILS: dict[str, Any] = {
+    "dose_min": {"type": "number"}, "dose_max": {"type": "number"},
+    "dose_unit": {"type": "string"}, "dose_text": {"type": "string"},
+    "p_value": {"type": "number"},
+    "effect_size": {"type": "string"}, "effect_value": {"type": "number"},
+    "effect_metric": _enum_of(_camo.EFFECT_METRICS),
+    "strength": _enum_of(_camo.STRENGTH_QUALITATIVE, ("not_specified",)),
+    "dose_response_shape": _enum_of(_camo.DOSE_RESPONSE_SHAPES, ("not_reported",)),
+    "duration": {"type": "string"}, "duration_months": {"type": "number"},
+    "time_since": {"type": "string"}, "time_since_months": {"type": "number"},
+    "lag_months": {"type": "number"}, "observation_grain": {"type": "string"},
+    "seasons": {"type": "array", "items": _enum_of(_camo.SEASONS)},
+    "moderator": {"type": "string"},
+    "interaction_type": _enum_of(_camo.INTERACTION_TYPES, ("not_specified",)),
+    "geographic_scope": {"type": "string"}, "temporal_scope": {"type": "string"},
+    "contributing_sole": _enum_of(_camo.CONTRIBUTING_SOLE, ("not_addressed",)),
+    "proximate_distal": _enum_of(_camo.PROXIMATE_DISTAL, ("not_addressed",)),
+    "reversibility": _enum_of(_camo.REVERSIBILITY, ("not_addressed",)),
+    "determinism": _enum_of(_camo.DETERMINISM, ("not_addressed",)),
+    **{slot: _enum_of(_camo.FEATURE_ASSERTIONS, ("not_addressed",)) for slot in _camo.FEATURE_SLOTS},
+}
+_DETAIL_SCHEMA["properties"].update(OPTIONAL_DETAILS)
 
 DETAILS_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -793,8 +900,10 @@ def claim_line(k: int, claim: dict[str, Any]) -> str:
 
 
 def details_prompt(card: dict[str, Any] | None,
-                   items: list[tuple[str, str | None, str, list[tuple[int, dict[str, Any]]]]]) -> str:
-    """items: (section title, previous sentence or None, sentence, [(claim number, claim)])."""
+                   items: list[tuple[str, str | None, str, list[tuple[int, dict[str, Any]]]]],
+                   species: list[dict[str, Any]] | None = None) -> str:
+    """items: (section title, previous sentence or None, sentence, [(claim number, claim)]);
+    species: the species stage's list, so mediators and moderators name species as extract does."""
     card = card or {}
     design = card.get("study_design") or "not stated"
     head = f"Study design: {design}. {card.get('design_summary') or ''}".strip()
@@ -804,7 +913,8 @@ def details_prompt(card: dict[str, Any] | None,
         blocks.append(f"[{i}] Section: {section or 'unknown'}\n"
                       f"Before: {before or '(start of section)'}\n"
                       f"Sentence: {text}\nClaims:\n{listing}")
-    return head + "\n\nFill the details of the listed claims only.\n\n" + "\n\n".join(blocks)
+    return (species_block(species) + head + "\n\nFill the details of the listed claims only.\n\n"
+            + "\n\n".join(blocks))
 
 
 def parse_detail(item: Any) -> dict[str, Any] | None:
@@ -829,6 +939,21 @@ def parse_detail(item: Any) -> dict[str, Any] | None:
     accounts = [accounts] if isinstance(accounts, str) else accounts if isinstance(accounts, list) else []
     out["accounts"] = list(dict.fromkeys(a for a in (_choice(x, _camo.PHILOSOPHICAL_ACCOUNTS) for x in accounts)
                                          if a))
+    for key, spec in OPTIONAL_DETAILS.items():  # optional keys: kept only when present and valid
+        value = item.get(key)
+        if spec.get("type") == "number":
+            value = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        elif "enum" in spec:
+            value = _choice(value, tuple(spec["enum"]))
+        elif spec.get("type") == "array":
+            value = [v for v in (_choice(x, tuple(spec["items"]["enum"])) for x in (value or [])
+                                 if isinstance(value, list)) if v] or None
+        else:
+            value = _text(value)
+        if value is not None:
+            out[key] = value
+    if "interaction_type" in out and "moderator" not in out:
+        del out["interaction_type"]
     return out
 
 

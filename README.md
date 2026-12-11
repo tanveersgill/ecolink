@@ -73,7 +73,11 @@ ecolink run
   Stages: register (doc ID) -> clean (markdown -> prose sections, split off
   references) -> cite (in-text citations -> doc:<id>) -> segment (sentence
   IDs <doc-id>-<section>-<sentence>; section = heading number in file order,
-  0 = before the first heading) -> causal (LLM pass 1, every sentence: does it
+  0 = before the first heading) -> species (no LLM: species named in the paper,
+  italic binomials plus plain ones whose "G. epithet" abbreviation also appears,
+  looked up in NCBITaxon via EBI's OLS4, exact unique match only, cached in
+  <out>/ncbitaxon_cache.json; runs before the LLM stages so the details prompt can
+  list them, telling the model to write those species by their full name) -> causal (LLM pass 1, every sentence: does it
   contain a causal claim? yes / maybe / no, where maybe = annotators could go
   either way) -> filter (TODO, off by default; `--filter` runs it: LLM pass 2, yes/maybe sentences only, with the section
   title and previous sentence as context: keep the claim if both ends name an
@@ -85,14 +89,19 @@ ecolink run
   an entity + entity type + measured attribute + change, plus predicate,
   negation, causal language, hedge words and source this_study / cited_work /
   background) -> card (LLM, once per paper: the study design, a CAMO evidence type,
-  from the abstract and methods) -> details (LLM pass 4, sentences with this_study
-  claims, same context plus the card: per claim the mechanism (mediator, its
-  change, pathway), evidence type, comparator type, dose level, significance,
-  analysis method, scope and philosophical accounts) -> ontology (no LLM: species named in the paper are looked up in
-  NCBITaxon via EBI's OLS4, exact unique match only, cached in
-  <out>/ncbitaxon_cache.json; abbreviations like "S. canadensis" are written out
-  in node names, and an entity that is exactly a species gets its NCBITaxon ID as
-  entity_term) -> build (no LLM: this_study claims become CAMO nodes and edges;
+  and the ecosystem (IUCN GET level 3) from the abstract and methods) -> details
+  (LLM pass 4, sentences with this_study claims, same context plus the card and the
+  species list: per claim the mechanism (mediator, its change, pathway), evidence
+  type, comparator type, dose level, significance, analysis method, scope and
+  philosophical accounts; plus, only when the sentence states them, dose numbers and
+  unit, P value, effect size and metric, qualitative strength, dose-response shape,
+  timing (duration, time since the cause, lag, grain, seasons), a moderator and its
+  interaction type, geographic/temporal scope, and the framing slots
+  contributing_sole, proximate_distal, reversibility, determinism, necessity,
+  sufficiency, temporal_ordering, specificity, stability, proportionality) -> ground (no LLM:
+  abbreviations like "S. canadensis" are written out in node names (mediators too),
+  and an entity that is exactly a species gets its NCBITaxon ID as entity_term)
+  -> build (no LLM: this_study claims become CAMO nodes and edges;
   nodes merge on entity + attribute + change + type; cited and background claims
   stay in claims.json only; a mediator becomes its own node, referenced by the
   edge's mediation; camo.detail_slots maps details, the card's design and

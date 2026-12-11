@@ -11,6 +11,9 @@ with the paper's bibliographic metadata.
     clean        markdown -> numbered sections of prose; split off the references
     cite         parse the reference list, rewrite in-text citations as doc IDs
     segment      split into sentences with IDs <doc-id>-<section>-<sentence>
+    species      no LLM: the species the paper names, with their abbreviations and
+                 NCBITaxon IDs (see `taxa`). Runs before the LLM stages so the details
+                 prompt can list them; ground uses them to write species out in full
     causal       LLM pass 1: does each sentence contain a causal claim? (yes / maybe / no)
     filter       (parked, TODO; only with filter=True) LLM pass 2 on the yes/maybe
                  sentences: keep the claim if both ends name an identifiable thing
@@ -23,8 +26,7 @@ with the paper's bibliographic metadata.
     details      LLM pass 4, on the sentences with this_study claims: per claim the
                  mechanism (mediator, pathway), evidence type, comparator type, dose
                  level, statistics, scope and philosophical accounts
-    ontology     no LLM: the paper's species with NCBITaxon IDs (see `taxa`);
-                 each extracted entity gets a display name with abbreviated
+    ground       no LLM: each extracted entity (and mediator, moderator) gets a display name with abbreviated
                  species written out, and a CURIE when it is exactly a species
     build        no LLM: project the this_study claims into CAMO nodes and edges
                  (see `camo.build_graph`)
@@ -63,6 +65,7 @@ class Context:
     cleaned: textclean.CleanDoc | None = None
     citations: Citations | None = None
     sentences: list[Sentence] = field(default_factory=list)
+    species: list[dict[str, Any]] = field(default_factory=list)  # {name, abbrev, curie}, from the species stage
     info: dict[str, Any] = field(default_factory=dict)  # stage settings/stats for the intermediate file
     prior: dict[str, dict[str, Any]] = field(default_factory=dict)  # sentence id -> earlier claims-file entry
     reuse: frozenset[str] = frozenset()  # LLM stages whose results may be taken from `prior`
@@ -135,6 +138,30 @@ class Segment:
     def run(self, ctx: Context) -> None:
         assert ctx.cleaned is not None and ctx.doc_id
         ctx.sentences = segment(ctx.doc_id, ctx.cleaned.sections)
+
+
+@dataclass
+class Species:
+    """No LLM: the species the paper names (body only), with NCBITaxon IDs.
+
+    Runs before the LLM stages so the extract prompt can list them. Stored in
+    ``ctx.species`` and ``ctx.info["ontology"] = {lookup, species: [{name, abbrev, curie}]}``;
+    the ground stage adds the per-entity names and terms.
+    """
+
+    lookup: taxa.Lookup | None = None
+    name: str = "species"
+
+    def run(self, ctx: Context) -> None:
+        text = ctx.paper.text
+        refs = ctx.cleaned.references_raw if ctx.cleaned else ""
+        if refs:
+            text = text.replace(refs, "")  # species in reference titles are not the paper's
+        ctx.species = taxa.legend(text, self.lookup, spelling=ctx.paper.text)  # refs count as spelling evidence
+        ctx.info["ontology"] = {
+            "lookup": "NCBITaxon via OLS4, exact unique label" if self.lookup else None,
+            "species": ctx.species,
+        }
 
 
 Progress = Callable[[str, int, int], None]  # (stage name, batches done, batches total)
@@ -400,7 +427,7 @@ class Details(LLMStage):
     def prompt(self, ctx: Context, batch: list[Sentence]) -> str:
         card = (ctx.info.get("card") or {}).get("card")
         items = [(*item, study_claims(s)) for item, s in zip(context_items(ctx, batch), batch)]
-        return llm.details_prompt(card, items)
+        return llm.details_prompt(card, items, ctx.species)
 
     def parse(self, reply: str, n: int) -> list[dict[str, Any]]:
         return llm.parse_details_reply(reply, n)
@@ -429,38 +456,28 @@ class Details(LLMStage):
         ctx.info[self.name].update({"claims": asked, "claims_with_details": answered})
 
 
-@dataclass
-class Ontology:
-    """No LLM: species legend with NCBITaxon IDs, and per extracted entity its name and term.
+class Ground:
+    """No LLM: per extracted entity its display name and term, from the species stage's list.
 
-    ``ctx.info["ontology"] = {species: [{name, abbrev, curie}], entities: {raw entity:
-    {name, term}}}``. The extract results themselves are left as the model wrote them.
-    Runs every time (it is cheap with the lookup cache), so ``--reuse causal,extract``
-    re-runs only this and the build.
+    Adds ``entities: {raw entity: {name, term}}`` and ``grounded`` to ``ctx.info["ontology"]``.
+    The extract results themselves are left as the model wrote them. Runs every time, so
+    ``--reuse causal,extract`` re-runs only this and the build.
     """
 
-    lookup: taxa.Lookup | None = None
-    name: str = "ontology"
+    name = "ground"
 
     def run(self, ctx: Context) -> None:
-        text = ctx.paper.text
-        refs = ctx.cleaned.references_raw if ctx.cleaned else ""
-        if refs:
-            text = text.replace(refs, "")  # species in reference titles are not the paper's
-        species = taxa.legend(text, self.lookup)
         entities: dict[str, dict[str, Any]] = {}
         for claim in sentence_claims(ctx.sentences):
-            mediator = (claim.get("details") or {}).get("mediator")
-            for var in (claim["cause"], claim["effect"], *([{"entity": mediator}] if mediator else [])):
+            details = claim.get("details") or {}
+            extra = [{"entity": details[k]} for k in ("mediator", "moderator") if details.get(k)]
+            for var in (claim["cause"], claim["effect"], *extra):
                 raw = var["entity"]
                 if raw not in entities:
-                    entities[raw] = {"name": taxa.expand(raw, species), "term": taxa.ground(raw, species)}
-        ctx.info["ontology"] = {
-            "lookup": "NCBITaxon via OLS4, exact unique label" if self.lookup else None,
-            "species": species,
-            "entities": entities,
-            "grounded": sum(1 for e in entities.values() if e["term"]),
-        }
+                    entities[raw] = {"name": taxa.expand(raw, ctx.species), "term": taxa.ground(raw, ctx.species)}
+        onto = ctx.info.setdefault("ontology", {"lookup": None, "species": ctx.species})
+        onto["entities"] = entities
+        onto["grounded"] = sum(1 for e in entities.values() if e["term"])
 
 
 class BuildGraph:
@@ -526,7 +543,7 @@ def extraction_pipeline(
     TODO: the stage-2 filter is parked (its prompt was shaped on the one gold paper,
     so it risks overfitting). It only runs when ``filter=True`` (``ecolink run --filter``).
     """
-    stages: list[Stage] = [Register(), Clean(), Cite(), Segment()]
+    stages: list[Stage] = [Register(), Clean(), Cite(), Segment(), Species(lookup)]
     if client is not None:
         kw = dict(batch_size=sentence_batch_size, workers=workers, progress=progress)
         stages.append(DetectCausal(client, **kw))
@@ -536,6 +553,6 @@ def extraction_pipeline(
         if details:
             stages.append(StudyCard(client))
             stages.append(Details(client, **{**kw, "batch_size": details_batch_size}))
-        stages.append(Ontology(lookup))
+        stages.append(Ground())
         stages.append(BuildGraph())
     return Pipeline(stages=stages, table=table, prior=prior or {}, reuse=reuse, prior_info=prior_info or {})

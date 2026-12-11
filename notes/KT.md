@@ -23,6 +23,8 @@ deterministic steps first, an LLM only where language understanding is needed:
   clean      markdown -> numbered sections of prose; references split off (textclean.py)
   cite       parse the reference list; in-text citations become doc:<id> (citations.py)
   segment    sentences with IDs <doc-id>-<section>-<n> (segment.py)
+  species    no LLM: species named in the paper get NCBITaxon IDs via the OLS4 service
+             (taxa.py). Runs before the LLM stages so the extract prompt can list them.
   causal     LLM stage 1: does each sentence contain a causal claim? yes/maybe/no.
              Deliberately generous (recall first).
   filter     LLM stage 2, PARKED (off unless --filter): reject vague claims.
@@ -30,16 +32,20 @@ deterministic steps first, an LLM only where language understanding is needed:
              (cause and effect each with entity, entity type, attribute, change;
              predicate, negated, causal language, hedge, amount, levels, condition,
              compared_to, source = this_study / cited_work / background).
+             (No species list: it cost Qwen ~8 Murphy gold edges; ground expands names.)
              Replies are constrained to a JSON schema and validated (llm.py).
   card       LLM, once per paper: the study design (a CAMO evidence type) from the abstract
              and methods, shown to the details stage and used as the default evidence type.
   details    LLM stage 4 on sentences with this_study claims: per claim the mechanism
              (mediator, its change, pathway), evidence type, comparator type, dose level,
-             significance, analysis method, scope and philosophical accounts (llm.py,
-             DETAILS_SYSTEM); camo.detail_slots writes them to CAMO. `--no-details` skips
-             card and details.
-  ontology   no LLM: species found in the paper get NCBITaxon IDs via the OLS4 service
-             (taxa.py); abbreviated names ("S. canadensis") are expanded.
+             significance, analysis method, scope and philosophical accounts (always), plus
+             optional keys given only when the sentence states them (llm.OPTIONAL_DETAILS):
+             dose numbers, P value, effect size, dose-response shape, timing, moderator,
+             geographic/temporal scope and the framing slots (contributing_sole, necessity,
+             ...). The card also gives the ecosystem. camo.detail_slots writes them all to
+             CAMO. `--no-details` skips card and details.
+  ground     no LLM: abbreviated names ("S. canadensis") in entities are expanded; an
+             entity that is exactly a listed species gets its NCBITaxon ID.
   build      no LLM: this_study claims become CAMO nodes and edges (camo.py). Claims
              from cited work stay in the claims file but are not graphed.
 
@@ -52,7 +58,9 @@ Code map:
                  taxa.py, score.py (scorer), annotate.py (hand-annotation form),
                  render/ (graph pages), cli.py (run | graph | score | hand-annotate)
   tools/         scorer_ecoweaver.py (second scorer), claude_extract.py (run the
-                 extract stage with replies written elsewhere), make_results.py
+                 extract stage with replies written elsewhere), make_results.py,
+                 pipeline_page.py (out/pipeline.html: every stage in a sidebar tab, with
+                 the current prompts, a real batch and reply, and why each stage is built so)
   tests/         `uv run pytest`
 
 LLM access: llm.BrineClient, an OpenAI-compatible client. Providers:

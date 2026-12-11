@@ -83,6 +83,66 @@ ANALYSIS_METHODS = ("anova", "manova", "mixed_model", "regression", "ordination"
                     "nonparametric", "bayesian", "descriptive_only", "not_reported")
 SCOPES = ("assertional", "contingent", "prototypical", "universal", "unclear")
 
+# Further edge slots the details stage fills (CAMO 0.10.0); tests check them against the schema.
+FEATURE_ASSERTIONS = ("explicitly_asserted", "implicitly_assumed", "explicitly_denied", "not_addressed")
+FEATURE_SLOTS = ("necessity", "sufficiency", "temporal_ordering", "specificity", "stability", "proportionality")
+DETERMINISM = ("deterministic_process", "indeterministic_process", "epistemic_probability_only", "ambiguous",
+               "not_addressed")
+PROXIMATE_DISTAL = ("proximate", "distal", "both_specified", "not_addressed")
+CONTRIBUTING_SOLE = ("sole_cause", "contributing_cause", "not_addressed")
+REVERSIBILITY = ("reversible", "irreversible", "partially_reversible", "hysteresis", "not_addressed")
+EFFECT_METRICS = ("raw_mean_difference", "standardized_mean_difference", "log_response_ratio", "percent_change",
+                  "risk_ratio", "odds_ratio", "correlation_coefficient", "regression_coefficient",
+                  "variance_explained", "other")
+STRENGTH_QUALITATIVE = ("strong", "moderate", "weak", "negligible", "not_specified")
+DOSE_RESPONSE_SHAPES = ("monotonic", "threshold", "saturating", "unimodal", "none", "not_reported")
+INTERACTION_TYPES = ("synergistic", "antagonistic", "qualitative", "quantitative", "not_specified")
+SEASONS = ("early_spring", "mid_spring", "late_spring", "spring", "early_summer", "summer", "autumn", "winter",
+           "growing_season", "dormant_season")
+# EcosystemFunctionalGroupEnum (IUCN Global Ecosystem Typology level 3), for the study card
+ECOSYSTEMS = (
+    "tropical_subtropical_lowland_rainforests", "tropical_subtropical_dry_forests_and_thickets",
+    "tropical_subtropical_montane_rainforests", "tropical_heath_forests",
+    "boreal_and_temperate_high_montane_forests_and_woodlands", "deciduous_temperate_forests",
+    "oceanic_cool_temperate_rainforests", "warm_temperate_laurophyll_forests",
+    "temperate_pyric_humid_forests", "temperate_pyric_sclerophyll_forests_and_woodlands",
+    "seasonally_dry_tropical_shrublands", "seasonally_dry_temperate_heaths_and_shrublands",
+    "cool_temperate_heathlands", "young_rocky_pavements_screes_and_lava_flows", "trophic_savannas",
+    "pyric_tussock_savannas", "hummock_savannas", "temperate_woodlands",
+    "temperate_subhumid_grasslands", "semi_desert_steppe",
+    "succulent_or_thorny_deserts_and_semi_deserts", "sclerophyll_hot_deserts_and_semi_deserts",
+    "cool_deserts_and_semi_deserts", "hyper_arid_deserts",
+    "ice_sheets_glaciers_and_perennial_snowfields",
+    "polar_alpine_cliffs_screes_outcrops_and_lava_flows", "polar_tundra_and_deserts",
+    "temperate_alpine_grasslands_and_shrublands", "sown_pastures_and_fields", "plantations",
+    "urban_and_industrial_ecosystems", "derived_semi_natural_pastures_and_oldfields", "aerobic_caves",
+    "endolithic_systems", "anthropogenic_subterranean_voids", "underground_streams_and_pools",
+    "groundwater_ecosystems", "water_pipes_and_subterranean_canals", "flooded_mines_and_other_voids",
+    "anchialine_caves", "anchialine_pools", "sea_caves", "tropical_flooded_forests_and_peat_forests",
+    "subtropical_temperate_forested_wetlands", "permanent_marshes", "seasonal_floodplain_marshes",
+    "episodic_arid_floodplains", "boreal_temperate_and_montane_peat_bogs", "boreal_and_temperate_fens",
+    "permanent_upland_streams", "permanent_lowland_rivers", "freeze_thaw_rivers_and_streams",
+    "seasonal_upland_streams", "seasonal_lowland_rivers", "episodic_arid_rivers",
+    "large_lowland_rivers", "large_permanent_freshwater_lakes", "small_permanent_freshwater_lakes",
+    "seasonal_freshwater_lakes", "freeze_thaw_freshwater_lakes", "ephemeral_freshwater_lakes",
+    "permanent_salt_and_soda_lakes", "ephemeral_salt_lakes", "artesian_springs_and_oases",
+    "geothermal_pools_and_wetlands", "subglacial_lakes", "large_reservoirs", "rice_paddies",
+    "freshwater_aquafarms", "canals_ditches_and_drains", "deepwater_coastal_inlets",
+    "permanently_open_riverine_estuaries_and_bays", "intermittently_closed_and_open_lakes_and_lagoons",
+    "seagrass_meadows", "kelp_forests", "photic_coral_reefs", "shellfish_beds_and_reefs",
+    "photo_limited_marine_animal_forests", "subtidal_rocky_reefs", "subtidal_sand_beds",
+    "subtidal_mud_plains", "upwelling_zones", "rhodolith_maerl_beds", "epipelagic_ocean_waters",
+    "mesopelagic_ocean_waters", "bathypelagic_ocean_waters", "abyssopelagic_ocean_waters", "sea_ice",
+    "continental_and_island_slopes", "submarine_canyons", "abyssal_plains",
+    "seamounts_ridges_and_plateaus", "deepwater_biogenic_beds", "hadal_trenches_and_troughs",
+    "chemosynthetically_based_ecosystems", "submerged_artificial_structures", "rocky_shorelines",
+    "muddy_shorelines", "sandy_shorelines", "boulder_and_cobble_shores",
+    "coastal_shrublands_and_grasslands", "large_seabird_and_pinniped_colonies", "artificial_shorelines",
+    "coastal_river_deltas", "intertidal_forests_and_shrublands", "coastal_saltmarshes_and_reedbeds",
+    "tropical_alpine_grasslands_and_herbfields", "annual_croplands", "constructed_lacustrine_wetlands",
+    "marine_aquafarms"
+)
+
 # EvidenceTypeEnum -> DirectionEvidenceEnum, for direction.evidence_for_direction
 DIRECTION_EVIDENCE = {
     "randomized_experiment": "experimental", "quasi_experiment": "experimental",
@@ -213,8 +273,60 @@ def _pick(value: Any, allowed: tuple[str, ...]) -> str | None:
     return value if isinstance(value, str) and value in allowed else None
 
 
+def _dose(d: dict[str, Any]) -> dict[str, Any] | None:
+    """QuantityValue from the details' dose numbers; None without a number (CAMO needs one)."""
+    low, high = d.get("dose_min"), d.get("dose_max")
+    if low is None and high is None:
+        return None
+    q: dict[str, Any] = ({"numeric_value": float(low if low is not None else high)}
+                         if low is None or high is None or low == high
+                         else {"minimum_value": float(min(low, high)), "maximum_value": float(max(low, high))})
+    if d.get("dose_unit"):
+        q["unit_text"] = d["dose_unit"]
+    if d.get("dose_text"):
+        q["verbatim"] = d["dose_text"]
+    return q
+
+
+def _strength(d: dict[str, Any]) -> dict[str, Any] | None:
+    """StrengthAnnotation: test, P value, effect size and dose-response, whatever the details give."""
+    s: dict[str, Any] = {}
+    for key, slot, allowed in (("significance", "significance", SIGNIFICANCE),
+                               ("analysis_method", "analysis_method", ANALYSIS_METHODS),
+                               ("effect_metric", "effect_metric", EFFECT_METRICS),
+                               ("strength", "qualitative_descriptor", STRENGTH_QUALITATIVE),
+                               ("dose_response_shape", "dose_response_shape", DOSE_RESPONSE_SHAPES)):
+        if _pick(d.get(key), allowed):
+            s[slot] = d[key]
+    if isinstance(d.get("p_value"), (int, float)):
+        s["p_value"] = float(d["p_value"])
+    if d.get("effect_size"):
+        s["quantitative_value"] = d["effect_size"]
+    if isinstance(d.get("effect_value"), (int, float)):
+        s["quantitative_numeric"] = float(d["effect_value"])
+    if "dose_response_shape" in s:
+        s["dose_response"] = s["dose_response_shape"] != "none"
+    return {"status": "explicitly_asserted", **s} if s else None
+
+
+def _temporal_extent(d: dict[str, Any]) -> dict[str, Any] | None:
+    t: dict[str, Any] = {}
+    for key, slot in (("duration", "duration_text"), ("time_since", "time_since_intervention_text"),
+                      ("observation_grain", "observation_grain")):
+        if d.get(key):
+            t[slot] = d[key]
+    for key, slot in (("duration_months", "duration_months"), ("lag_months", "lag_months"),
+                      ("time_since_months", "time_since_intervention_months")):
+        if isinstance(d.get(key), (int, float)):
+            t[slot] = float(d[key])
+    seasons = [x for x in d.get("seasons") or [] if x in SEASONS]
+    if seasons:
+        t["observation_seasons"] = seasons
+    return t or None
+
+
 def detail_slots(claim: dict[str, Any], card: dict[str, Any] | None, mediator_id: str | None,
-                 predicate: str, language: str) -> dict[str, Any]:
+                 predicate: str, language: str, moderator_id: str | None = None) -> dict[str, Any]:
     """CAMO edge slots from a claim's details (details stage) and its extracted context fields.
 
     - direction: uncertain for hedged claims, else asserted; evidence_for_direction from the
@@ -226,6 +338,10 @@ def detail_slots(claim: dict[str, Any], card: dict[str, Any] | None, mediator_id
     - scope (details); context_dependence: the claim's condition (extract).
     - evidential_basis: the claim's evidence type (details), else the study card's design;
       evidence_objects is mechanism when a mediator is named, else correlation.
+    - dose (numbers + unit), strength (also P value, effect size, dose-response), temporal_extent,
+      moderation (the moderator node), context_dependence's geographic/temporal scope, and the
+      framing slots (contributing_sole, proximate_distal, reversibility, determinism, necessity,
+      sufficiency, ...) from the details' optional keys; ecosystem_context from the study card.
     """
     d = claim.get("details") or {}
     slots: dict[str, Any] = {}
@@ -236,12 +352,9 @@ def detail_slots(claim: dict[str, Any], card: dict[str, Any] | None, mediator_id
         if evidence in DIRECTION_EVIDENCE:
             direction["evidence_for_direction"] = DIRECTION_EVIDENCE[evidence]
         slots["direction"] = direction
-    significance = _pick(d.get("significance"), SIGNIFICANCE)
-    method = _pick(d.get("analysis_method"), ANALYSIS_METHODS)
-    if significance or method:
-        slots["strength"] = {"status": "explicitly_asserted",
-                             **({"significance": significance} if significance else {}),
-                             **({"analysis_method": method} if method else {})}
+    strength = _strength(d)
+    if strength:
+        slots["strength"] = strength
     ctype = _pick(d.get("comparator_type"), COMPARATOR_TYPES)
     compared_to = claim.get("compared_to")
     if compared_to or ctype not in (None, "not_reported", "not_applicable"):
@@ -255,15 +368,39 @@ def detail_slots(claim: dict[str, Any], card: dict[str, Any] | None, mediator_id
         level = dose_level_from_words(claim.get("amount"))
     if level:
         slots["dose_level"] = level
+    dose = _dose(d)
+    if dose:
+        slots["dose"] = dose
     if mediator_id:
         slots["mediation"] = {"status": "explicitly_asserted", "mediator_node_ids": [mediator_id]}
         if d.get("pathway"):
             slots["mediation"]["pathway_description"] = d["pathway"]
+    if moderator_id:
+        slots["moderation"] = {"status": "explicitly_asserted", "moderator_node_ids": [moderator_id]}
+        if _pick(d.get("interaction_type"), INTERACTION_TYPES):
+            slots["moderation"]["interaction_type"] = d["interaction_type"]
     scope = _pick(d.get("scope"), SCOPES)
     if scope:
         slots["scope"] = scope
+    context: dict[str, Any] = {}
     if claim.get("condition"):
-        slots["context_dependence"] = {"status": "explicitly_asserted", "scope_conditions": [claim["condition"]]}
+        context["scope_conditions"] = [claim["condition"]]
+    for key in ("geographic_scope", "temporal_scope"):
+        if d.get(key):
+            context[key] = d[key]
+    if context:
+        slots["context_dependence"] = {"status": "explicitly_asserted", **context}
+    extent = _temporal_extent(d)
+    if extent:
+        slots["temporal_extent"] = extent
+    for key, allowed in (("contributing_sole", CONTRIBUTING_SOLE), ("proximate_distal", PROXIMATE_DISTAL),
+                         ("reversibility", REVERSIBILITY), ("determinism", DETERMINISM),
+                         *((slot, FEATURE_ASSERTIONS) for slot in FEATURE_SLOTS)):
+        if _pick(d.get(key), allowed):
+            slots[key] = d[key]
+    ecosystem = _pick((card or {}).get("ecosystem"), ECOSYSTEMS)
+    if ecosystem:
+        slots["ecosystem_context"] = ecosystem
     if evidence:
         slots["evidential_basis"] = {"evidence_types": [evidence],
                                      "evidence_objects": ["mechanism" if mediator_id else "correlation"]}
@@ -321,16 +458,19 @@ def build_graph(graph: Graph, claims: list[dict[str, Any]], annotator: str | Non
         details = claim.get("details") or {}
         accounts = [a for a in dict.fromkeys(details.get("accounts") or []) if a in PHILOSOPHICAL_ACCOUNTS]
         edge["philosophical_accounts"] = accounts or list(PLACEHOLDER_ACCOUNTS.get(language, DEFAULT_ACCOUNTS))
-        mediator_id = None
-        if isinstance(details.get("mediator"), str) and details["mediator"].strip():
-            var = resolve({"entity": details["mediator"].strip(), "entity_type": "environmental_process",
-                           "attribute": None, "change": details.get("mediator_change")}, entities)
-            mkey = node_key(var)
-            if mkey not in nodes:
-                nodes[mkey] = make_node(var, doc_id)
-            if nodes[mkey]["id"] not in (subject, obj):
-                mediator_id = nodes[mkey]["id"]
-        edge.update(detail_slots(claim, card, mediator_id, predicate, language))
+        third: dict[str, str | None] = {}  # mediator / moderator node ids
+        for role, change_key, etype in (("mediator", "mediator_change", "environmental_process"),
+                                        ("moderator", None, "environmental_variable")):
+            third[role] = None
+            if isinstance(details.get(role), str) and details[role].strip():
+                var = resolve({"entity": details[role].strip(), "entity_type": etype, "attribute": None,
+                               "change": details.get(change_key) if change_key else None}, entities)
+                mkey = node_key(var)
+                if mkey not in nodes:
+                    nodes[mkey] = make_node(var, doc_id)
+                if nodes[mkey]["id"] not in (subject, obj):
+                    third[role] = nodes[mkey]["id"]
+        edge.update(detail_slots(claim, card, third["mediator"], predicate, language, third["moderator"]))
         if annotator:
             edge["annotator"] = f"ecolink/{annotator}"
         notes = [] if accounts else [PLACEHOLDER_NOTE]

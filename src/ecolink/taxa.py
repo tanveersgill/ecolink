@@ -30,7 +30,10 @@ from typing import Any
 Lookup = Callable[[str], "str | None"]
 
 _EPITHET = r"[a-z]{3,}(?:-[a-z]+)?"
-ITALIC_RE = re.compile(r"(?<![*_\w])[*_]{1,2}([A-Z][a-z]{2,})\s+(" + _EPITHET + r")[*_]{1,2}")
+# The trailing group catches letters right after the closing marker: either italics that close
+# mid-word in the PDF conversion ("*Claytonia vir*ginica") or a missing space ("*Cytisus
+# scoparius*in Australia"); `find_species` tells them apart.
+ITALIC_RE = re.compile(r"(?<![*_\w])[*_]{1,2}([A-Z][a-z]{2,})\s+(" + _EPITHET + r")[*_]{1,2}([a-z]*)")
 PLAIN_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+(" + _EPITHET + r")\b")
 ABBREV_RE = re.compile(r"\b([A-Z])\.\s*(" + _EPITHET + r")\b")
 NOT_EPITHETS = {"spp", "sp", "and", "the", "for", "with", "were", "was", "are", "var", "ssp"}
@@ -74,18 +77,25 @@ class OLSLookup:
         return curie
 
 
-def find_species(text: str) -> list[dict[str, Any]]:
+def find_species(text: str, spelling: str | None = None) -> list[dict[str, Any]]:
     """Species named in `text`, in order of first mention: {name, abbrev}.
 
     `abbrev` ("S. canadensis") is set when it appears in the text and no other
-    species found shares it.
+    species found shares it. Letters glued to the end of an italic name
+    ("*Claytonia vir*ginica") join the epithet only when the joined epithet is
+    written out somewhere in `spelling` (default `text`; pass the whole paper,
+    reference list included, for more evidence); otherwise they are a missing space.
     """
+    spelling = text if spelling is None else spelling
     abbrevs = {(g, sp) for g, sp in ABBREV_RE.findall(text)}
     names: dict[str, None] = {}
     for m in sorted([*ITALIC_RE.finditer(text), *(m for m in PLAIN_RE.finditer(text)
                                                   if (m.group(1)[0], m.group(2)) in abbrevs)],
                     key=lambda m: m.start()):
         genus, epithet = m.group(1), m.group(2)
+        tail = m.group(3) if m.re is ITALIC_RE else ""
+        if tail and re.search(rf"\b{re.escape(epithet + tail)}\b", spelling):
+            epithet += tail
         if epithet not in NOT_EPITHETS:
             names.setdefault(f"{genus} {epithet}", None)
     short: dict[str, list[str]] = {}
@@ -101,9 +111,9 @@ def find_species(text: str) -> list[dict[str, Any]]:
     return out
 
 
-def legend(text: str, lookup: Lookup | None) -> list[dict[str, Any]]:
+def legend(text: str, lookup: Lookup | None, spelling: str | None = None) -> list[dict[str, Any]]:
     """`find_species` plus each name's NCBITaxon CURIE (None if not found or no lookup)."""
-    return [{**sp, "curie": lookup(sp["name"]) if lookup else None} for sp in find_species(text)]
+    return [{**sp, "curie": lookup(sp["name"]) if lookup else None} for sp in find_species(text, spelling)]
 
 
 def expand(entity: str, species: list[dict[str, Any]]) -> str:

@@ -150,3 +150,16 @@ def test_vocab_tables_match_schema():
     }
     assert set(camo.ENTITY_TYPES) == set(pv("EntityTypeEnum"))
     assert set(camo.DIRECTION_STATUSES) == set(pv("DirectionStatusEnum"))
+    for table, enum in ((camo.FEATURE_ASSERTIONS, "FeatureAssertionEnum"), (camo.DETERMINISM, "DeterminismEnum"),
+                        (camo.PROXIMATE_DISTAL, "ProximateDistalEnum"), (camo.CONTRIBUTING_SOLE, "ContributingSoleEnum"),
+                        (camo.REVERSIBILITY, "ReversibilityEnum"), (camo.EFFECT_METRICS, "EffectMetricEnum"),
+                        (camo.STRENGTH_QUALITATIVE, "StrengthQualitativeEnum"),
+                        (camo.DOSE_RESPONSE_SHAPES, "DoseResponseShapeEnum"),
+                        (camo.INTERACTION_TYPES, "InteractionTypeEnum"), (camo.SEASONS, "SeasonEnum"),
+                        (camo.ECOSYSTEMS, "EcosystemFunctionalGroupEnum"), (camo.EVIDENCE_TYPES, "EvidenceTypeEnum"),
+                        (camo.COMPARATOR_TYPES, "ComparatorTypeEnum"), (camo.DOSE_LEVELS, "DoseLevelEnum"),
+                        (camo.SIGNIFICANCE, "SignificanceEnum"), (camo.ANALYSIS_METHODS, "AnalysisMethodEnum"),
+                        (camo.SCOPES, "ScopeEnum"), (camo.PHILOSOPHICAL_ACCOUNTS, "PhilosophicalAccountEnum")):
+        assert set(table) == set(pv(enum)), enum
+    edge = s["classes"]["CausalEdge"]["attributes"]
+    assert all(edge[slot]["range"] == "FeatureAssertionEnum" for slot in camo.FEATURE_SLOTS)
